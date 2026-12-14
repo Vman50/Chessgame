@@ -1,9 +1,10 @@
 // Chess Arena single-page app
-import { Chess } from '/vendor/chess.js';
+import { Chess } from '../vendor/chess.js';
 import { Board } from './board.js';
 import { sound } from './sound.js';
 import { BOTS } from './engine.js';
 import * as chaos from './abilities.js';
+import { STATIC, localApi, localUser, offlineSocket } from './offline.js';
 const ABIL = Object.fromEntries(chaos.ABILITIES.map((a) => [a.id, a]));
 
 // ---------- helpers ----------
@@ -31,6 +32,7 @@ function toast(msg, kind = '') {
 const state = { token: localStorage.getItem('token'), user: null, guestId: localStorage.getItem('guestId') };
 if (!state.guestId) { state.guestId = crypto.randomUUID().replace(/-/g, '').slice(0, 12); localStorage.setItem('guestId', state.guestId); }
 async function api(path, opts = {}) {
+  if (STATIC) return localApi(path, opts);
   const res = await fetch(path, { ...opts, headers: { 'content-type': 'application/json', ...(state.token ? { authorization: `Bearer ${state.token}` } : {}) } });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || res.statusText);
@@ -39,6 +41,7 @@ async function api(path, opts = {}) {
 let socket;
 function connectSocket() {
   socket?.disconnect();
+  if (STATIC) { socket = offlineSocket; return; }
   socket = io({ auth: { token: state.token, guestId: state.guestId } });
   socket.on('hello', (h) => { state.me = h; });
   socket.on('toast', (m) => toast(m, 'err'));
@@ -50,6 +53,7 @@ function connectSocket() {
   socket.on('connect', () => { if (currentGame?.online) currentGame.watch(); });
 }
 async function loadMe() {
+  if (STATIC) { state.user = localUser(); renderAccount(); return; }
   if (state.token) {
     try { state.user = (await api('/api/me')).user; } catch { state.user = null; }
     if (!state.user) { state.token = null; localStorage.removeItem('token'); }
@@ -58,6 +62,10 @@ async function loadMe() {
 }
 function renderAccount() {
   const u = state.user;
+  if (STATIC) {
+    $('#account').innerHTML = `<a href="#/shop" class="credits-pill" title="Your credits (saved in this browser)">🪙 ${u.wallet.credits}</a> <span class="tier" title="Static GitHub Pages build: bots and pass & play work; online play needs the server">📴 Offline</span>`;
+    return;
+  }
   $('#account').innerHTML = u
     ? `<a href="#/shop" class="credits-pill" title="Your credits">🪙 ${u.wallet?.credits ?? 0}</a>
        <a href="#/u/${esc(u.username)}" class="me ${u.wallet?.premium ? 'gold-name' : ''}">${u.wallet?.premium ? '👑 ' : ''}${esc(u.username)} <small>${u.ratings.blitz.rating}</small></a> <button class="btn ghost sm" id="logout">Log out</button>`
@@ -81,6 +89,7 @@ const routes = [
   [/^#?\/?$/, pageLobby, 'lobby'],
   [/^#\/bots$/, pageBots, 'bots'],
   [/^#\/bot\/(\w+)\/([wbr])(?:\/(chaos))?$/, pageBotGame, 'bots'],
+  [/^#\/local\/(classic|chaos)$/, pageLocal, 'lobby'],
   [/^#\/shop(?:\?purchase=([\w-]+))?$/, pageShop, 'shop'],
   [/^#\/game\/([\w-]+)$/, pageGame, 'game'],
   [/^#\/c\/([\w-]+)$/, pageChallenge, 'lobby'],
@@ -114,7 +123,16 @@ function pageLobby() {
   view.innerHTML = `
   ${daily ? `<div class="daily"><span>🎁 <b>Daily bonus ready!</b> Claim your free credits.</span><button class="btn primary sm" id="claimDaily">Claim</button></div>` : ''}
   <div class="lobby">
-    <section class="card">
+    ${STATIC ? `<section class="card">
+      <div class="row between"><div class="row"><h2 style="margin:0">Play</h2>
+        <div class="mode-tabs"><button data-mode="classic" class="${mode === 'classic' ? 'active' : ''}">♟ Classic</button><button data-mode="chaos" class="chaos ${mode === 'chaos' ? 'active' : ''}">⚡ Chaos</button></div></div></div>
+      <div class="tc-grid offline-grid">
+        <a class="tc" href="#/local/${mode}"><b>👥 Pass & play</b><span>Two players, one device${mode === 'chaos' ? ' · all abilities free' : ''}</span></a>
+        <a class="tc" href="#/bots"><b>🤖 vs Computer</b><span>6 bots · earn credits</span></a>
+        <a class="tc" href="#/shop"><b>⚡ Abilities</b><span>Unlock with credits</span></a></div>
+      ${mode === 'chaos' ? `<p class="chaos-note">⚡ <b>Chaos mode:</b> abilities mid-game — snipe with bishops, freeze pieces, teleport, call down meteors. Up to ${chaos.MAX_USES} per player per game.</p>` : ''}
+      <p class="muted">📴 This is the offline version hosted on GitHub Pages: your credits and unlocks are saved in this browser. Online matchmaking, accounts, ratings and the leaderboard need the Chess Arena server — see the <a href="https://github.com/Vman50/chessgame#run">README</a> to run it.</p>
+    </section>` : `<section class="card">
       <div class="row between"><div class="row"><h2 style="margin:0">Quick pairing</h2>
         <div class="mode-tabs"><button data-mode="classic" class="${mode === 'classic' ? 'active' : ''}">♟ Classic</button><button data-mode="chaos" class="chaos ${mode === 'chaos' ? 'active' : ''}">⚡ Chaos</button></div></div>
         <label class="toggle ${state.user ? '' : 'disabled'}" title="${state.user ? '' : 'Log in to play rated games'}">
@@ -124,16 +142,17 @@ function pageLobby() {
       ${mode === 'chaos' ? `<p class="chaos-note">⚡ <b>Chaos mode:</b> spend credits on abilities mid-game — snipe with bishops, freeze pieces, teleport, call down meteors. Up to ${chaos.MAX_USES} abilities per game. Separate <b>Chaos</b> rating. <a href="#/shop">Unlock abilities →</a></p>` : ''}
       <div id="queueBar"></div>
       ${state.user ? '' : '<p class="muted">Playing as a guest. <a href="#/register">Create an account</a> to play rated games, climb the leaderboard and keep your game history.</p>'}
-    </section>
+      <p class="muted">Sitting next to your opponent? <a href="#/local/${mode}">👥 Pass & play on this device</a></p>
+    </section>`}
     <section class="card">
       <div class="row between"><h2>Play the computer</h2><a href="#/bots">All bots →</a></div>
-      <div class="bot-strip">${BOTS.map((b) => `<a class="bot-chip" href="#/bot/${b.id}/r" title="${esc(b.description)}"><span class="emoji">${b.emoji}</span><b>${esc(b.name)}</b><small>${b.rating}</small></a>`).join('')}</div>
+      <div class="bot-strip">${BOTS.map((b) => ` <a class="bot-chip" href="#/bot/${b.id}/r${mode === 'chaos' ? '/chaos' : ''}" title="${esc(b.description)}"><span class="emoji">${b.emoji}</span><b>${esc(b.name)}</b><small>${b.rating}</small></a>`).join('')}</div>
     </section>
-    <section class="card">
+    ${STATIC ? '' : `<section class="card">
       <div class="row between"><h2>Live games</h2><span class="muted" id="onlineCount"></span></div>
       <div id="liveList" class="live-list"><p class="muted">Loading…</p></div>
     </section>
-    ${state.user ? `<section class="card">${myRatingsHtml(state.user)}</section>` : ''}
+    ${state.user ? `<section class="card">${myRatingsHtml(state.user)}</section>` : ''}`}
   </div>`;
   $('#rated')?.addEventListener('change', (e) => localStorage.setItem('rated', e.target.checked));
   view.querySelectorAll('[data-mode]').forEach((b) => b.addEventListener('click', () => { localStorage.setItem('mode', b.dataset.mode); pageLobby(); }));
@@ -146,9 +165,9 @@ function pageLobby() {
     if (getMode() === 'chaos' && !state.user) return toast('Log in to play Chaos mode', 'err');
     socket.emit('queue:join', { tc: b.dataset.tc, rated: !!$('#rated')?.checked, mode: getMode() });
   }));
-  $('#customBtn').addEventListener('click', challengeDialog);
+  $('#customBtn')?.addEventListener('click', challengeDialog);
   renderQueueBar();
-  api('/api/live').then((d) => { state.lobby = { games: d.games, online: d.stats.online, playing: d.stats.playing }; state.stats = d.stats; renderLiveList(); });
+  if (!STATIC) api('/api/live').then((d) => { state.lobby = { games: d.games, online: d.stats.online, playing: d.stats.playing }; state.stats = d.stats; renderLiveList(); });
 }
 const getMode = () => (localStorage.getItem('mode') === 'chaos' ? 'chaos' : 'classic');
 function myRatingsHtml(u) {
@@ -316,19 +335,19 @@ class GameView {
   renderAbilities() {
     const el = $('#abilityPanel'); if (!el) return;
     if (!this.isChaos || !this.myColor()) { el.innerHTML = ''; return; }
-    const w = state.user?.wallet;
+    const w = this.abilityWallet ? this.abilityWallet() : state.user?.wallet;
     if (!w) { el.innerHTML = '<div class="card ability-panel"><a href="#/login">Log in</a> to use abilities.</div>'; return; }
     const st = this.chaosState(), color = this.myColor(), chess = this.liveChess();
     const blocked = this.abilitiesBlocked();
     const used = st.uses[color];
-    el.innerHTML = `<div class="card ability-panel"><div class="head"><span>⚡ Abilities · ${used}/${chaos.MAX_USES} used</span><span class="reward">🪙 ${w.credits}</span></div>
+    el.innerHTML = `<div class="card ability-panel"><div class="head"><span>⚡ Abilities · ${used}/${chaos.MAX_USES} used</span><span class="reward">${w.free ? 'free in pass & play' : `🪙 ${w.credits}`}</span></div>
       <div class="ability-bar">${chaos.ABILITIES.map((a) => {
         const owned = w.owned.includes(a.id);
         const why = !owned ? (a.premium ? 'Arena Pass ability — see the shop' : `Locked — unlock for ${a.unlock} credits in the shop`)
           : w.credits < a.cost ? `Need ${a.cost} credits` : blocked || chaos.canUseAbility(chess, st, color, a.id);
         return `<button class="ability-btn ${owned ? '' : 'locked'} ${this.targeting?.id === a.id ? 'active' : ''}" data-ab="${a.id}" ${why && this.targeting?.id !== a.id ? 'disabled' : ''}
           title="${esc(a.name)} (${a.cost} credits)${a.freeAction ? ' · free action' : ''}\n${esc(a.description)}${why ? `\n⛔ ${esc(why)}` : ''}">
-          <span class="c">${a.cost}</span><span class="e">${a.emoji}</span><span class="n">${esc(a.name)}</span></button>`;
+          <span class="c">${w.free ? '' : a.cost}</span><span class="e">${a.emoji}</span><span class="n">${esc(a.name)}</span></button>`;
       }).join('')}</div><div class="ability-hint" id="abHint">${this.targeting ? this.targetHint() : ''}</div></div>`;
     el.querySelectorAll('[data-ab]').forEach((b) => b.addEventListener('click', () => this.startAbility(b.dataset.ab)));
   }
@@ -564,7 +583,7 @@ function pageBots() {
 }
 let worker, reqId = 0;
 function askBot(fen, botId, timeMs) {
-  worker ||= new Worker('/js/bot-worker.js', { type: 'module' });
+  worker ||= new Worker(new URL('./bot-worker.js', import.meta.url), { type: 'module' });
   const id = ++reqId;
   return new Promise((resolve, reject) => {
     const h = (e) => { if (e.data.id !== id) return; worker.removeEventListener('message', h); e.data.error ? reject(new Error(e.data.error)) : resolve(e.data.move); };
@@ -724,6 +743,7 @@ class BotGame extends GameView {
     if (state.user) {
       try {
         const r = await api('/api/botgame', { method: 'POST', body: JSON.stringify({ pgn: this.pgn(result), result, reason, botName: this.bot.name, botId: this.bot.id, color: this.color, mode: this.isChaos ? 'chaos' : 'classic', log: this.isChaos ? this.log : undefined }) });
+        if (STATIC) { state.user = localUser(); renderAccount(); }
         if (r.earned && $('#earned')) $('#earned').innerHTML = `<span class="reward">+${r.earned} 🪙 credits</span>`;
         else if (won && $('#earned')) $('#earned').innerHTML = '<small>Daily bot-credit limit reached</small>';
       } catch {}
@@ -735,6 +755,95 @@ function pageBotGame(botId, color, mode) {
   const bot = BOTS.find((b) => b.id === botId);
   if (!bot) { location.hash = '#/bots'; return; }
   currentGame = new BotGame(bot, color === 'r' ? (Math.random() < 0.5 ? 'w' : 'b') : color, mode);
+}
+
+// ---------- pass & play (two humans, one device) ----------
+class LocalGame extends GameView {
+  constructor(mode) {
+    super({ online: false });
+    this.isChaos = mode === 'chaos';
+    this.chess = new Chess(); this.over = null;
+    this.cs = this.isChaos ? chaos.createChaosState() : null;
+    this.log = [];
+    this.autoFlip = localStorage.getItem('autoFlip') === 'on';
+    $('#meta').innerHTML = `${this.isChaos ? '<span class="tag-chaos">⚡ chaos</span> ' : ''}Pass & play · unrated`;
+    $('#controls').innerHTML = `<label class="toggle"><input type="checkbox" id="autoFlip" ${this.autoFlip ? 'checked' : ''}> Flip board each turn</label>
+      <button class="btn ghost" id="resign">🏳 Resign</button><a class="btn ghost" href="#/local/${mode}" id="restart">↻ New game</a>`;
+    $('#autoFlip').addEventListener('change', (e) => { this.autoFlip = e.target.checked; localStorage.setItem('autoFlip', this.autoFlip ? 'on' : 'off'); this.sync(); });
+    $('#resign').addEventListener('click', () => {
+      if (this.over) return;
+      const side = this.chess.turn() === 'w' ? 'White' : 'Black';
+      if (confirm(`${side} resigns?`)) this.end(this.chess.turn() === 'w' ? '0-1' : '1-0', `${side.toLowerCase()} resigned`);
+    });
+    $('#restart').addEventListener('click', (e) => { e.preventDefault(); if (confirm('Start a new game?')) route(); });
+    this.sync(); sound.start();
+  }
+  moves() { return this.isChaos ? this.log : this.chess.history({ verbose: true }); }
+  canMove() { return !this.over && !this.targeting && this.viewPly === null; }
+  chaosState() { return this.cs; }
+  chaosEffects() { return this.cs ? chaos.effectsView(this.cs) : []; }
+  liveChess() { return new Chess(this.chess.fen()); }
+  myColor() { return this.isChaos ? this.chess.turn() : null; }
+  abilityWallet() { return { free: true, credits: Infinity, owned: chaos.ABILITIES.map((a) => a.id) }; }
+  abilitiesBlocked() { return this.over ? 'Game over' : this.viewPly !== null ? 'Go to the latest move first' : null; }
+  sendAbility(id, targets) {
+    const color = this.chess.turn();
+    const r = chaos.useAbility(this.chess, this.cs, color, id, targets);
+    if (r.error) return toast(r.error, 'err');
+    sound.ability();
+    this.log.push({ kind: 'ability', by: color, text: r.text, fen: this.chess.fen() });
+    this.sync(); this.checkEnd();
+  }
+  renderPlayers() {
+    const bottom = this.board.orientation, top = bottom === 'w' ? 'b' : 'w';
+    const info = (c) => ({ name: c === 'w' ? 'White' : 'Black', extra: !this.over && this.chess.turn() === c ? ' <span class="thinking">to move</span>' : '' });
+    $('#pTop').innerHTML = this.playerHtml(info(top), top, null);
+    $('#pBottom').innerHTML = this.playerHtml(info(bottom), bottom, null);
+  }
+  sync() {
+    this.viewPly = null;
+    if (this.autoFlip && !this.over) this.board.orientation = this.chess.turn();
+    const last = this.moves().at(-1);
+    this.board.setPosition(this.chess.fen(), last?.from ? last : null);
+    this.renderMoves(); this.renderPlayers(); this.renderAbilities();
+  }
+  userMove(from, to, promotion) {
+    const by = this.chess.turn();
+    let m;
+    if (this.isChaos) {
+      m = chaos.makeMove(this.chess, this.cs, { from, to, promotion });
+      if (m.error) { toast(m.error, 'err'); return this.sync(); }
+      this.log.push({ kind: 'move', by, san: m.san, from: m.from, to: m.to, fen: this.chess.fen(), extra: !!m.extraMove });
+      if (m.extraMove) toast('⚡ Double move — go again!');
+    } else m = this.chess.move({ from, to, promotion });
+    sound.forSan(m.san);
+    this.sync(); this.checkEnd();
+  }
+  checkEnd() {
+    const c = this.chess;
+    let st = null;
+    if (this.isChaos) st = chaos.gameStatus(c, this.cs);
+    else if (c.isGameOver()) st = c.isCheckmate() ? { result: c.turn() === 'w' ? '0-1' : '1-0', reason: 'checkmate' }
+      : { result: '1/2-1/2', reason: c.isStalemate() ? 'stalemate' : c.isInsufficientMaterial() ? 'insufficient material' : c.isThreefoldRepetition() ? 'threefold repetition' : '50-move rule' };
+    if (st) this.end(st.result, st.reason);
+    return !!st;
+  }
+  end(result, reason) {
+    this.over = { result, reason };
+    this.cancelTargeting(); sound.end();
+    const head = result === '1/2-1/2' ? 'Draw' : `${result === '1-0' ? 'White' : 'Black'} wins`;
+    $('#banner').innerHTML = `<div class="banner result"><div class="res">${result}</div><b>${head}</b><span>${esc(reason)}</span>
+      <div class="row"><a class="btn primary sm" href="#/local/${this.isChaos ? 'chaos' : 'classic'}" id="again">Play again</a><a class="btn ghost sm" href="#/">Home</a></div></div>`;
+    $('#again').addEventListener('click', (e) => { e.preventDefault(); route(); });
+    this.renderPlayers(); this.renderAbilities();
+  }
+}
+function pageLocal(mode) { currentGame = new LocalGame(mode); }
+function needsServer() {
+  view.innerHTML = `<div class="card narrow center"><h2>📴 Needs the online server</h2>
+    <p>Accounts, ratings and the leaderboard live on the Chess Arena server, which GitHub Pages can't run.</p>
+    <p class="muted">Bots, pass & play and abilities work right here. To host the full site with multiplayer, run the Node server — see the <a href="https://github.com/Vman50/chessgame#run">README</a>.</p>
+    <div class="row" style="justify-content:center"><a class="btn primary" href="#/bots">Play a bot</a><a class="btn" href="#/local/classic">Pass & play</a></div></div>`;
 }
 
 // ---------- shop ----------
@@ -750,19 +859,19 @@ async function pageShop(purchaseId) {
     <div class="card"><div class="row between"><h2 style="margin:0">⚡ Abilities</h2><span id="shopWallet"></span></div>
       <p class="muted">Unlock abilities with credits, then spend credits each time you use one in a <b>Chaos</b> game (max ${chaos.MAX_USES} per game). Earn credits by playing: +10 per finished game, +15 per win, +5 extra in Chaos, daily bonus, and beating bots.</p>
       <div class="shop-grid" id="abilityGrid"></div></div>
-    <div class="card"><h2>💎 Get more credits</h2>
+    ${STATIC ? '<div class="card"><h2>💎 Get more credits</h2><p class="muted">Earn credits by beating bots and claiming the daily bonus. Credit packs and the Arena Pass (legendary abilities) are only sold in the online version.</p></div>' : `<div class="card"><h2>💎 Get more credits</h2>
       ${shop.paymentMode === 'demo' ? '<div class="demo-banner">🧪 <b>Demo mode:</b> payments are simulated and no money is charged. Set <code>STRIPE_SECRET_KEY</code> on the server to take real payments.</div>' : ''}
       <div class="shop-grid">${shop.products.map((p) => `
         <div class="shop-card product ${p.premium ? 'pass' : ''}"><div class="emoji">${p.emoji}</div><h3>${esc(p.name)}</h3>
           <div class="amt">${p.premium ? '' : `${p.credits.toLocaleString()} 🪙`}</div>${p.tag ? `<p>${esc(p.tag)}</p>` : '<p></p>'}
-          <button class="btn primary" data-buy="${p.id}" ${p.premium && w?.premium ? 'disabled' : ''}>${p.premium && w?.premium ? 'Owned ✓' : `$${(p.cents / 100).toFixed(2)}`}</button></div>`).join('')}</div></div>
+          <button class="btn primary" data-buy="${p.id}" ${p.premium && w?.premium ? 'disabled' : ''}>${p.premium && w?.premium ? 'Owned ✓' : `$${(p.cents / 100).toFixed(2)}`}</button></div>`).join('')}</div></div>`}
     ${state.user ? `<div class="card"><h2>History</h2>${shop.history.length ? `<table class="table ledger"><tbody>${shop.history.map((h) => `<tr><td class="${h.delta > 0 ? 'pos' : 'neg'}">${h.delta > 0 ? '+' : ''}${h.delta}</td><td>${esc(h.reason)}</td><td class="muted">${ago(h.at)}</td></tr>`).join('')}</tbody></table>` : '<p class="muted">Nothing yet.</p>'}</div>` : ''}`;
   const renderGrid = () => {
     const w = state.user?.wallet;
     $('#abilityGrid').innerHTML = [...shop.abilities].sort((a, b) => TIER_ORDER[a.tier] - TIER_ORDER[b.tier]).map((a) => {
       const owned = w?.owned.includes(a.id);
       const action = owned ? '<span class="btn sm" style="cursor:default">✓ Unlocked</span>'
-        : a.premium ? '<button class="btn sm" data-buy="arena_pass">👑 Arena Pass</button>'
+        : a.premium ? (STATIC ? '<span class="btn sm" style="cursor:default">👑 Online only</span>' : '<button class="btn sm" data-buy="arena_pass">👑 Arena Pass</button>')
         : `<button class="btn primary sm" data-unlock="${a.id}" ${!w || w.credits < a.unlock ? 'disabled' : ''}>Unlock · ${a.unlock} 🪙</button>`;
       return `<div class="shop-card ${owned ? 'owned' : ''} ${a.tier}"><div class="emoji">${a.emoji}</div><h3>${esc(a.name)}</h3>
         <small class="tier-${a.tier}" style="text-transform:uppercase;font-weight:700">${a.tier}${a.freeAction ? ' · free action' : ''}</small>
@@ -824,6 +933,7 @@ async function pollPurchase(id) {
 
 // ---------- leaderboard ----------
 async function pageLeaderboard(cat) {
+  if (STATIC) return needsServer();
   const cats = ['bullet', 'blitz', 'rapid', 'chaos'];
   view.innerHTML = `<div class="card"><div class="row between"><h2>Leaderboard</h2>
     <div class="tabs">${cats.map((c) => `<a href="#/leaderboard/${c}" class="${c === cat ? 'active' : ''}">${c === 'chaos' ? '⚡ chaos' : c}</a>`).join('')}</div></div>
@@ -841,6 +951,7 @@ async function pageLeaderboard(cat) {
 
 // ---------- profile ----------
 async function pageProfile(name) {
+  if (STATIC) return needsServer();
   view.innerHTML = '<div class="card center"><span class="spinner"></span></div>';
   try {
     const { user: u, games } = await api(`/api/users/${encodeURIComponent(name)}`);
@@ -864,6 +975,7 @@ async function pageProfile(name) {
 
 // ---------- auth ----------
 function pageAuth(mode) {
+  if (STATIC) return needsServer();
   const reg = mode === 'register';
   view.innerHTML = `<div class="card narrow center"><h2>${reg ? 'Create your account' : 'Welcome back'}</h2>
     <form id="authForm" class="form"><input name="username" placeholder="Username" autocomplete="username" required minlength="3" maxlength="20">
@@ -883,6 +995,7 @@ function pageAuth(mode) {
 
 window.addEventListener('hashchange', () => { if (state.user && (currentPage === 'lobby' || currentPage === 'profile')) loadMe(); });
 
+if (STATIC) document.querySelectorAll('.online-only').forEach((e) => e.remove());
 await loadMe();
 connectSocket();
 route();

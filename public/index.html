@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Chess Arena</title>
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>♞</text></svg>">
-  <link rel="stylesheet" href="/css/style.css">
+  <link rel="stylesheet" href="css/style.css">
 </head>
 <body>
   <header class="top">
@@ -13,7 +13,7 @@
     <nav>
       <a href="#/" data-nav="lobby">Play</a>
       <a href="#/bots" data-nav="bots">Bots</a>
-      <a href="#/leaderboard/blitz" data-nav="leaderboard">Leaderboard</a>
+      <a href="#/leaderboard/blitz" data-nav="leaderboard" class="online-only">Leaderboard</a>
       <a href="#/shop" data-nav="shop">Shop</a>
     </nav>
     <div class="spacer"></div>
@@ -22,7 +22,7 @@
   </header>
   <main id="view"></main>
   <div id="toasts"></div>
-  <script src="/socket.io/socket.io.js"></script>
-  <script type="module" src="/js/app.js"></script>
+  <script src="socket.io/socket.io.js"></script>
+  <script type="module" src="js/app.js"></script>
 </body>
 </html>

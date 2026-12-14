@@ -9,6 +9,7 @@ A complete chess website: play bots, play people in real time, and climb a ranke
 - **Ranking**: accounts, Elo ratings per category (bullet/blitz/rapid; provisional K=40 for the first 20 games), tiers (Bronze → Grandmaster), global rank, peak rating, leaderboards.
 - **Profiles & archive**: game history with rating deltas, replay viewer (keyboard ← →), PGN copy/download. Bot games are saved to your history (unrated).
 - Guests can play casual games without signing up.
+- **Pass & play**: two people on one device, classic or Chaos (all abilities free).
 
 ## ⚡ Chaos mode, credits & shop
 - **Credits** 🪙: 100 to start, +10 per finished game (10+ moves), +15 for a win / +5 for a draw, +5 extra in Chaos, +25 daily bonus, and 1–20 for beating bots (capped at 60/day).
@@ -53,5 +54,11 @@ public/js/engine.js bot engine (alpha-beta, quiescence, PST eval, opening book)
 public/js/bot-worker.js runs the engine off the main thread
 ```
 
-## Deploying
+## GitHub Pages (offline version)
+`docs/` holds a static build that runs with no server: **bots, pass & play (two players on one device), and Chaos abilities**, with credits and unlocks saved in the browser's localStorage. Online matchmaking, accounts, ratings, the leaderboard and purchases need the Node server.
+
+- Live at **https://vman50.github.io/Chessgame/** once Pages is enabled: *Settings → Pages → Build and deployment → Deploy from a branch → `main` / `/docs`*.
+- After changing anything in `public/`, rebuild with `npm run build:pages` and commit `docs/`.
+
+## Deploying the full site
 It's a single Node process with no external services, so it runs anywhere Node 22 runs (Render, Railway, Fly.io, a VPS). Mount a persistent disk at `data/` so accounts and ratings survive restarts. Put it behind HTTPS in production.

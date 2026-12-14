@@ -208,3 +208,7 @@ dialog::backdrop { background: rgba(0,0,0,.6); }
 .ledger { font-size: .9rem; } .ledger td.pos { color: var(--accent); } .ledger td.neg { color: var(--danger); }
 .checkout { padding: 24px; display: flex; flex-direction: column; gap: 12px; min-width: 340px; }
 .checkout .fake-card { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 12px; color: var(--muted); font-family: ui-monospace, monospace; }
+.offline-grid { grid-template-columns: repeat(3, 1fr); }
+.offline-grid .tc { color: var(--text); text-decoration: none; }
+.offline-grid .tc b { font-size: 1.3rem; }
+@media (max-width: 900px) { .offline-grid { grid-template-columns: 1fr; } }

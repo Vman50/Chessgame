@@ -1,5 +1,5 @@
 // Interactive chessboard: click-to-move and drag-and-drop, legal-move hints, promotion picker.
-import { Chess } from '/vendor/chess.js';
+import { Chess } from '../vendor/chess.js';
 
 const GLYPH = { k: '♚', q: '♛', r: '♜', b: '♝', n: '♞', p: '♟' };
 const FILES = 'abcdefgh';
