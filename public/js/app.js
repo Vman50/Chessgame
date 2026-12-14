@@ -1,0 +1,608 @@
+// Chess Arena single-page app
+import { Chess } from '/vendor/chess.js';
+import { Board } from './board.js';
+import { sound } from './sound.js';
+import { BOTS } from './engine.js';
+
+// ---------- helpers ----------
+const $ = (s, el = document) => el.querySelector(s);
+const view = $('#view');
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+const TIER_ICON = { Bronze: '🥉', Silver: '🥈', Gold: '🥇', Platinum: '💠', Diamond: '💎', Master: '👑', Grandmaster: '🏆' };
+const tierOf = (r) => (r >= 2400 ? 'Grandmaster' : r >= 2100 ? 'Master' : r >= 1800 ? 'Diamond' : r >= 1500 ? 'Platinum' : r >= 1200 ? 'Gold' : r >= 900 ? 'Silver' : 'Bronze');
+const tierBadge = (r) => { const t = tierOf(r); return `<span class="tier tier-${t}" title="${t}">${TIER_ICON[t]} ${t}</span>`; };
+const fmtClock = (ms) => {
+  ms = Math.max(0, ms);
+  if (ms < 10_000) return (ms / 1000).toFixed(1);
+  const s = Math.ceil(ms / 1000);
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+};
+const ago = (t) => { const s = (Date.now() - t) / 1000; return s < 60 ? 'just now' : s < 3600 ? `${~~(s / 60)}m ago` : s < 86400 ? `${~~(s / 3600)}h ago` : `${~~(s / 86400)}d ago`; };
+function toast(msg, kind = '') {
+  const t = document.createElement('div');
+  t.className = `toast ${kind}`; t.textContent = msg;
+  $('#toasts').appendChild(t);
+  setTimeout(() => t.remove(), 3500);
+}
+
+// ---------- session ----------
+const state = { token: localStorage.getItem('token'), user: null, guestId: localStorage.getItem('guestId') };
+if (!state.guestId) { state.guestId = crypto.randomUUID().replace(/-/g, '').slice(0, 12); localStorage.setItem('guestId', state.guestId); }
+async function api(path, opts = {}) {
+  const res = await fetch(path, { ...opts, headers: { 'content-type': 'application/json', ...(state.token ? { authorization: `Bearer ${state.token}` } : {}) } });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || res.statusText);
+  return data;
+}
+let socket;
+function connectSocket() {
+  socket?.disconnect();
+  socket = io({ auth: { token: state.token, guestId: state.guestId } });
+  socket.on('hello', (h) => { state.me = h; });
+  socket.on('toast', (m) => toast(m, 'err'));
+  socket.on('game:start', ({ id }) => { sound.start(); location.hash = `#/game/${id}`; });
+  socket.on('game:active', ({ id }) => { if (!location.hash.startsWith('#/game/')) toast('You have a game in progress — rejoining'), (location.hash = `#/game/${id}`); });
+  socket.on('queue:status', (s) => { state.queue = s.searching ? s : null; renderQueueBar(); });
+  socket.on('lobby', (l) => { state.lobby = l; if (currentPage === 'lobby') renderLiveList(); });
+  socket.on('connect', () => { if (currentGame?.online) currentGame.watch(); });
+}
+async function loadMe() {
+  if (state.token) {
+    try { state.user = (await api('/api/me')).user; } catch { state.user = null; }
+    if (!state.user) { state.token = null; localStorage.removeItem('token'); }
+  }
+  renderAccount();
+}
+function renderAccount() {
+  const u = state.user;
+  $('#account').innerHTML = u
+    ? `<a href="#/u/${esc(u.username)}" class="me">${esc(u.username)} <small>${u.ratings.blitz.rating}</small></a> <button class="btn ghost sm" id="logout">Log out</button>`
+    : `<a class="btn sm" href="#/login">Log in</a> <a class="btn primary sm" href="#/register">Sign up</a>`;
+  $('#logout')?.addEventListener('click', async () => {
+    await api('/api/logout', { method: 'POST' }).catch(() => {});
+    state.token = null; state.user = null; localStorage.removeItem('token');
+    renderAccount(); connectSocket(); location.hash = '#/';
+  });
+}
+$('#soundBtn').addEventListener('click', () => {
+  const off = localStorage.getItem('sound') !== 'off';
+  localStorage.setItem('sound', off ? 'off' : 'on');
+  $('#soundBtn').textContent = off ? '🔇' : '🔊';
+});
+$('#soundBtn').textContent = localStorage.getItem('sound') === 'off' ? '🔇' : '🔊';
+
+// ---------- router ----------
+let currentPage = null, currentGame = null;
+const routes = [
+  [/^#?\/?$/, pageLobby, 'lobby'],
+  [/^#\/bots$/, pageBots, 'bots'],
+  [/^#\/bot\/(\w+)\/([wbr])$/, pageBotGame, 'bots'],
+  [/^#\/game\/([\w-]+)$/, pageGame, 'game'],
+  [/^#\/c\/([\w-]+)$/, pageChallenge, 'lobby'],
+  [/^#\/leaderboard\/(\w+)$/, pageLeaderboard, 'leaderboard'],
+  [/^#\/u\/([\w-]+)$/, pageProfile, 'profile'],
+  [/^#\/(login|register)$/, pageAuth, 'auth'],
+];
+function route() {
+  currentGame?.destroy(); currentGame = null;
+  const h = location.hash || '#/';
+  for (const [re, fn, name] of routes) {
+    const m = h.match(re);
+    if (m) {
+      currentPage = name;
+      document.querySelectorAll('[data-nav]').forEach((a) => a.classList.toggle('active', a.dataset.nav === name));
+      fn(...m.slice(1));
+      return;
+    }
+  }
+  view.innerHTML = '<div class="card center"><h2>Page not found</h2><a href="#/">Back to lobby</a></div>';
+}
+window.addEventListener('hashchange', route);
+
+// ---------- lobby ----------
+const TCS = [['1+0', 'Bullet'], ['2+1', 'Bullet'], ['3+0', 'Blitz'], ['3+2', 'Blitz'], ['5+0', 'Blitz'], ['10+0', 'Rapid'], ['15+10', 'Rapid']];
+function pageLobby() {
+  const rated = localStorage.getItem('rated') !== 'false' && !!state.user;
+  view.innerHTML = `
+  <div class="lobby">
+    <section class="card">
+      <div class="row between"><h2>Quick pairing</h2>
+        <label class="toggle ${state.user ? '' : 'disabled'}" title="${state.user ? '' : 'Log in to play rated games'}">
+          <input type="checkbox" id="rated" ${rated ? 'checked' : ''} ${state.user ? '' : 'disabled'}> Rated</label></div>
+      <div class="tc-grid">${TCS.map(([tc, cat]) => `<button class="tc" data-tc="${tc}"><b>${tc}</b><span>${cat}</span></button>`).join('')}
+        <button class="tc alt" id="customBtn"><b>Friend</b><span>Challenge link</span></button></div>
+      <div id="queueBar"></div>
+      ${state.user ? '' : '<p class="muted">Playing as a guest. <a href="#/register">Create an account</a> to play rated games, climb the leaderboard and keep your game history.</p>'}
+    </section>
+    <section class="card">
+      <div class="row between"><h2>Play the computer</h2><a href="#/bots">All bots →</a></div>
+      <div class="bot-strip">${BOTS.map((b) => `<a class="bot-chip" href="#/bot/${b.id}/r" title="${esc(b.description)}"><span class="emoji">${b.emoji}</span><b>${esc(b.name)}</b><small>${b.rating}</small></a>`).join('')}</div>
+    </section>
+    <section class="card">
+      <div class="row between"><h2>Live games</h2><span class="muted" id="onlineCount"></span></div>
+      <div id="liveList" class="live-list"><p class="muted">Loading…</p></div>
+    </section>
+    ${state.user ? `<section class="card">${myRatingsHtml(state.user)}</section>` : ''}
+  </div>`;
+  $('#rated')?.addEventListener('change', (e) => localStorage.setItem('rated', e.target.checked));
+  view.querySelectorAll('.tc[data-tc]').forEach((b) => b.addEventListener('click', () => {
+    if (state.queue?.tc === b.dataset.tc) return socket.emit('queue:leave');
+    socket.emit('queue:join', { tc: b.dataset.tc, rated: !!$('#rated')?.checked });
+  }));
+  $('#customBtn').addEventListener('click', challengeDialog);
+  renderQueueBar();
+  api('/api/live').then((d) => { state.lobby = { games: d.games, online: d.stats.online, playing: d.stats.playing }; state.stats = d.stats; renderLiveList(); });
+}
+function myRatingsHtml(u) {
+  return `<h2>Your ratings</h2><div class="rating-cards">${Object.values(u.ratings).map((r) => `
+    <div class="rating-card"><span class="cat">${r.category}</span><b>${r.rating}${r.games < 20 ? '<sup title="Provisional">?</sup>' : ''}</b>${tierBadge(r.rating)}
+    <small>${r.games} game${r.games === 1 ? "" : "s"}${r.rank ? ` · #${r.rank}` : ''}</small></div>`).join('')}</div>`;
+}
+function renderQueueBar() {
+  const el = $('#queueBar'); if (!el) return;
+  view.querySelectorAll('.tc').forEach((b) => b.classList.toggle('searching', state.queue?.tc === b.dataset.tc));
+  el.innerHTML = state.queue ? `<div class="queue"><span class="spinner"></span> Searching for a ${state.queue.rated ? 'rated' : 'casual'} ${state.queue.tc} opponent… <button class="btn ghost sm" id="cancelQ">Cancel</button></div>` : '';
+  $('#cancelQ')?.addEventListener('click', () => socket.emit('queue:leave'));
+}
+function renderLiveList() {
+  const l = state.lobby; const el = $('#liveList'); if (!el || !l) return;
+  $('#onlineCount').textContent = `${l.online} online · ${l.playing} games`;
+  el.innerHTML = l.games.length ? l.games.map((g) => `
+    <a class="live-game" href="#/game/${g.id}"><span>${esc(g.white)} ${g.whiteRating ? `<small>${g.whiteRating}</small>` : ''}</span>
+    <span class="vs">vs</span><span>${esc(g.black)} ${g.blackRating ? `<small>${g.blackRating}</small>` : ''}</span>
+    <span class="muted">${g.tc}${g.rated ? ' · rated' : ''} · move ${Math.ceil(g.moves / 2)}</span><span class="watch">👁 Watch</span></a>`).join('')
+    : '<p class="muted">No games right now — start one!</p>';
+}
+function challengeDialog() {
+  const dlg = document.createElement('dialog');
+  dlg.innerHTML = `<form method="dialog" class="dlg"><h3>Challenge a friend</h3>
+    <label>Time control <select name="tc">${TCS.map(([tc, c]) => `<option ${tc === '5+0' ? 'selected' : ''}>${tc}</option>`).join('')}</select></label>
+    <label>Your color <select name="color"><option value="random">Random</option><option value="w">White</option><option value="b">Black</option></select></label>
+    <label class="toggle ${state.user ? '' : 'disabled'}"><input type="checkbox" name="rated" ${state.user ? '' : 'disabled'}> Rated</label>
+    <div class="row end"><button class="btn ghost" value="cancel">Cancel</button><button class="btn primary" value="ok">Create link</button></div></form>`;
+  document.body.appendChild(dlg); dlg.showModal();
+  dlg.addEventListener('close', () => {
+    const f = dlg.querySelector('form');
+    if (dlg.returnValue === 'ok') socket.emit('challenge:create', { tc: f.tc.value, color: f.color.value, rated: f.rated.checked }, (r) => {
+      if (r.error) return toast(r.error, 'err');
+      location.hash = `#/c/${r.code}`;
+    });
+    dlg.remove();
+  });
+}
+function pageChallenge(code) {
+  view.innerHTML = '<div class="card center"><span class="spinner"></span></div>';
+  socket.emit('challenge:info', { code }, (c) => {
+    if (c.error) { view.innerHTML = `<div class="card center"><h2>${esc(c.error)}</h2><a href="#/">Back to lobby</a></div>`; return; }
+    const url = `${location.origin}/#/c/${code}`;
+    view.innerHTML = c.mine ? `
+      <div class="card center narrow"><h2>Challenge created</h2><p>${c.tc} · ${c.rated ? 'Rated' : 'Casual'} · you play ${c.color === 'random' ? 'a random color' : c.color === 'w' ? 'White' : 'Black'}</p>
+      <p>Send this link to your opponent. The game starts as soon as they open it and accept.</p>
+      <div class="copy"><input readonly value="${url}" id="cl"><button class="btn primary" id="copy">Copy</button></div>
+      <p class="muted"><span class="spinner"></span> Waiting for opponent… (keep this tab open)</p>
+      <button class="btn ghost" id="cancel">Cancel challenge</button></div>`
+      : `<div class="card center narrow"><h2>${esc(c.creator)} challenges you!</h2><p>${c.tc} · ${c.rated ? 'Rated' : 'Casual'}</p>
+      <button class="btn primary big" id="accept">Accept & play</button></div>`;
+    $('#copy')?.addEventListener('click', () => { navigator.clipboard?.writeText(url); $('#cl').select(); toast('Link copied'); });
+    $('#cancel')?.addEventListener('click', () => { socket.emit('challenge:cancel', { code }); location.hash = '#/'; });
+    $('#accept')?.addEventListener('click', () => socket.emit('challenge:accept', { code }, (r) => r.error && toast(r.error, 'err')));
+  });
+}
+
+// ---------- shared game view ----------
+class GameView {
+  constructor({ online }) {
+    this.online = online;
+    view.innerHTML = `
+    <div class="game-layout">
+      <div class="board-col">
+        <div class="player top" id="pTop"></div>
+        <div class="board-wrap"><div id="board"></div><div id="overlay"></div></div>
+        <div class="player bottom" id="pBottom"></div>
+      </div>
+      <aside class="side">
+        <div class="card moves-card">
+          <div class="meta" id="meta"></div>
+          <div class="moves" id="moves"></div>
+          <div class="nav-btns">
+            <button data-n="first" title="First">⏮</button><button data-n="prev" title="Previous">◀</button>
+            <button data-n="next" title="Next">▶</button><button data-n="last" title="Latest">⏭</button>
+            <button data-n="flip" title="Flip board">⇅</button></div>
+          <div class="controls" id="controls"></div>
+          <div id="banner"></div>
+        </div>
+        <div class="card chat-card" id="chatCard" hidden>
+          <div class="chat" id="chat"></div>
+          <form id="chatForm"><input id="chatInput" maxlength="200" placeholder="Say something nice…" autocomplete="off"></form>
+        </div>
+      </aside>
+    </div>`;
+    this.board = new Board($('#board'), {
+      canMove: (turn) => this.canMove(turn),
+      onMove: (from, to, promo, m) => this.userMove(from, to, promo, m),
+    });
+    this.viewPly = null; // null = live
+    view.querySelector('.nav-btns').addEventListener('click', (e) => {
+      const n = e.target.closest('button')?.dataset.n; if (!n) return;
+      const total = this.moves().length;
+      if (n === 'flip') { this.board.flip(); this.renderPlayers(); return; }
+      let p = this.viewPly ?? total;
+      p = n === 'first' ? 0 : n === 'prev' ? p - 1 : n === 'next' ? p + 1 : total;
+      this.goto(Math.max(0, Math.min(total, p)));
+    });
+    this._key = (e) => {
+      if (e.target.tagName === 'INPUT') return;
+      const map = { ArrowLeft: 'prev', ArrowRight: 'next', ArrowUp: 'first', ArrowDown: 'last', f: 'flip' };
+      const n = map[e.key]; if (n) { e.preventDefault(); view.querySelector(`[data-n="${n}"]`)?.click(); }
+    };
+    window.addEventListener('keydown', this._key);
+    $('#moves').addEventListener('click', (e) => { const p = e.target.dataset.ply; if (p) this.goto(+p); });
+  }
+  destroy() { this.board.destroy(); window.removeEventListener('keydown', this._key); clearInterval(this.tick); }
+  goto(ply) {
+    const total = this.moves().length;
+    this.viewPly = ply >= total ? null : ply;
+    const c = new Chess();
+    const mv = this.moves();
+    for (let i = 0; i < ply; i++) c.move(mv[i].san);
+    this.board.setPosition(c.fen(), ply > 0 ? mv[ply - 1] : null);
+    this.renderMoves();
+  }
+  renderMoves() {
+    const mv = this.moves(); const cur = this.viewPly ?? mv.length;
+    let h = '';
+    for (let i = 0; i < mv.length; i += 2) {
+      h += `<div class="mrow"><span class="num">${i / 2 + 1}.</span>` +
+        `<span data-ply="${i + 1}" class="${cur === i + 1 ? 'cur' : ''}">${mv[i].san}</span>` +
+        (mv[i + 1] ? `<span data-ply="${i + 2}" class="${cur === i + 2 ? 'cur' : ''}">${mv[i + 1].san}</span>` : '<span></span>') + '</div>';
+    }
+    const el = $('#moves'); el.innerHTML = h || '<p class="muted">No moves yet</p>';
+    if (this.viewPly === null) el.scrollTop = el.scrollHeight;
+  }
+  playerHtml(p, color, clockMs, active) {
+    const capt = this.captured(color);
+    return `<div class="pinfo"><span class="dot ${color}"></span>
+      ${p.link ? `<a href="#/u/${esc(p.name)}">${esc(p.name)}</a>` : `<span>${esc(p.name)}</span>`}
+      ${p.rating ? `<small>${p.rating}</small>` : ''}${p.extra || ''}
+      <span class="captured">${capt}</span></div>
+      ${clockMs != null ? `<div class="clock ${active ? 'active' : ''} ${clockMs < 20000 ? 'low' : ''}">${fmtClock(clockMs)}</div>` : ''}`;
+  }
+  /** pieces captured BY `color`, plus material lead */
+  captured(color) {
+    const val = { p: 1, n: 3, b: 3, r: 5, q: 9 }, glyph = { p: '♟', n: '♞', b: '♝', r: '♜', q: '♛' };
+    const start = { p: 8, n: 2, b: 2, r: 2, q: 1 };
+    const count = { w: { p: 0, n: 0, b: 0, r: 0, q: 0 }, b: { p: 0, n: 0, b: 0, r: 0, q: 0 } };
+    for (const row of this.board.chess.board()) for (const p of row) if (p && p.type !== 'k') count[p.color][p.type]++;
+    const opp = color === 'w' ? 'b' : 'w';
+    let s = '', mat = 0;
+    for (const t of ['q', 'r', 'b', 'n', 'p']) {
+      s += glyph[t].repeat(Math.max(0, start[t] - count[opp][t]));
+      mat += val[t] * (count[color][t] - count[opp][t]);
+    }
+    return `<span class="${opp}">${s}</span>${mat > 0 ? ` <b>+${mat}</b>` : ''}`;
+  }
+}
+
+// ---------- online game ----------
+class OnlineGame extends GameView {
+  constructor(id) {
+    super({ online: true });
+    this.id = id;
+    $('#chatCard').hidden = false;
+    $('#chatForm').addEventListener('submit', (e) => {
+      e.preventDefault(); const t = $('#chatInput').value; $('#chatInput').value = '';
+      socket.emit('game:chat', { id, text: t });
+    });
+    this.onUpdate = ({ state: s, move }) => {
+      if (s.id !== this.id) return;
+      const wasOver = !!this.s?.result;
+      this.apply(s);
+      if (move) sound.forSan(move.san);
+      if (s.result && !wasOver) sound.end();
+    };
+    this.onChat = (m) => this.addChat(m);
+    socket.on('game:update', this.onUpdate);
+    socket.on('game:chat', this.onChat);
+    this.watch();
+    this.tick = setInterval(() => this.renderPlayers(), 100);
+  }
+  destroy() { super.destroy(); socket.off('game:update', this.onUpdate); socket.off('game:chat', this.onChat); socket.emit('game:unwatch', { id: this.id }); }
+  watch() {
+    socket.emit('game:watch', { id: this.id }, (r) => {
+      if (r.error) { this.destroy(); currentGame = null; return showArchived(this.id); }
+      this.color = r.color;
+      if (this.color && this.board.orientation !== this.color) this.board.setOrientation(this.color);
+      $('#chat').innerHTML = ''; r.state.chat.forEach((m) => this.addChat(m));
+      this.apply(r.state);
+    });
+  }
+  moves() { return this.s?.moves || []; }
+  canMove(turn) { return !!this.color && !this.s?.result && this.viewPly === null && turn === this.color; }
+  apply(s) {
+    this.s = s; this.recvAt = Date.now();
+    if (this.viewPly === null) this.board.setPosition(s.fen, s.moves.at(-1) || null);
+    this.renderMoves(); this.renderPlayers(); this.renderControls();
+  }
+  clockNow(c) {
+    const s = this.s; const ms = s.clock[c];
+    return s.clockRunning && !s.result && s.turn === c ? ms - (Date.now() - this.recvAt) : ms;
+  }
+  renderPlayers() {
+    const s = this.s; if (!s) return;
+    const bottom = this.board.orientation, top = bottom === 'w' ? 'b' : 'w';
+    const info = (c) => {
+      const p = c === 'w' ? s.white : s.black;
+      const delta = s.ratingChange?.[c];
+      return { name: p.name, rating: p.rating, link: !p.guest,
+        extra: delta != null ? ` <span class="delta ${delta >= 0 ? 'up' : 'down'}">${delta >= 0 ? '+' : ''}${delta}</span>` : '' };
+    };
+    $('#pTop').innerHTML = this.playerHtml(info(top), top, this.clockNow(top), s.clockRunning && !s.result && s.turn === top);
+    $('#pBottom').innerHTML = this.playerHtml(info(bottom), bottom, this.clockNow(bottom), s.clockRunning && !s.result && s.turn === bottom);
+    // ask server to check flag if a clock hits zero
+    if (s.clockRunning && !s.result && this.clockNow(s.turn) < -300 && !this.flagAsked) { this.flagAsked = true; socket.emit('game:flag', { id: this.id }); setTimeout(() => (this.flagAsked = false), 1000); }
+  }
+  renderControls() {
+    const s = this.s, c = this.color;
+    $('#meta').innerHTML = `${s.tc} · ${s.rated ? 'Rated' : 'Casual'} ${s.category}${c ? '' : ' · <span class="muted">spectating</span>'}`;
+    let ctr = '';
+    if (c && !s.result) {
+      const early = s.moves.length < 2;
+      ctr = `<button class="btn ghost" id="resign">${early ? '✕ Abort' : '🏳 Resign'}</button>`;
+      if (!early) ctr += s.drawOffer === c ? '<span class="muted">Draw offered…</span>' : `<button class="btn ghost" id="draw">½ Offer draw</button>`;
+    }
+    $('#controls').innerHTML = ctr;
+    $('#resign')?.addEventListener('click', () => { if (s.moves.length < 2 || confirm('Resign this game?')) socket.emit('game:resign', { id: this.id }); });
+    $('#draw')?.addEventListener('click', () => socket.emit('game:draw', { id: this.id }));
+    let banner = '';
+    if (c && !s.result && s.drawOffer && s.drawOffer !== c) {
+      banner = `<div class="banner"><b>Your opponent offers a draw</b><div class="row"><button class="btn primary sm" id="acc">Accept</button><button class="btn ghost sm" id="dec">Decline</button></div></div>`;
+    }
+    if (s.result) {
+      const { result, reason } = s.result;
+      const head = result === '*' ? 'Game aborted' : result === '1/2-1/2' ? 'Draw' : `${result === '1-0' ? 'White' : 'Black'} wins`;
+      const youWon = c && ((result === '1-0' && c === 'w') || (result === '0-1' && c === 'b'));
+      const youLost = c && ((result === '1-0' && c === 'b') || (result === '0-1' && c === 'w'));
+      const rc = s.ratingChange && c ? s.ratingChange[c] : null;
+      const opp = c === 'w' ? 'b' : 'w';
+      banner = `<div class="banner result ${youWon ? 'win' : youLost ? 'loss' : ''}"><div class="res">${result !== '*' ? result : ''}</div><b>${head}</b><span>${reason}</span>
+        ${rc != null ? `<span>Rating: ${s.ratingChange[c + 'New']} (<span class="delta ${rc >= 0 ? 'up' : 'down'}">${rc >= 0 ? '+' : ''}${rc}</span>)</span>` : ''}
+        <div class="row">${c && result !== '*' ? `<button class="btn primary sm" id="rematch" ${s.rematch.includes(c) ? 'disabled' : ''}>${s.rematch.includes(c) ? 'Rematch sent' : s.rematch.includes(opp) ? 'Accept rematch' : 'Rematch'}</button>` : ''}
+        <a class="btn ghost sm" href="#/">New game</a></div></div>`;
+    }
+    $('#banner').innerHTML = banner;
+    $('#acc')?.addEventListener('click', () => socket.emit('game:draw', { id: this.id }));
+    $('#dec')?.addEventListener('click', () => socket.emit('game:decline', { id: this.id }));
+    $('#rematch')?.addEventListener('click', () => socket.emit('game:rematch', { id: this.id }));
+  }
+  userMove(from, to, promotion, m) {
+    sound.forSan(m.san);
+    socket.emit('game:move', { id: this.id, from, to, promotion }, (r) => {
+      if (r.error) { toast(r.error, 'err'); if (r.state) this.apply(r.state); }
+    });
+  }
+  addChat(m) {
+    const el = $('#chat'); if (!el) return;
+    el.insertAdjacentHTML('beforeend', `<div class="msg"><b class="${m.color || 'spec'}">${esc(m.from)}</b> ${esc(m.text)}</div>`);
+    el.scrollTop = el.scrollHeight;
+  }
+}
+function pageGame(id) { currentGame = new OnlineGame(id); }
+
+// Finished game from the archive (replay viewer)
+class ArchivedGame extends GameView {
+  constructor(g) {
+    super({ online: false });
+    const c = new Chess(); c.loadPgn(g.pgn);
+    this.g = g; this.mv = c.history({ verbose: true });
+    this.goto(this.mv.length);
+    const pl = (side) => ({ name: g[`${side}_name`], rating: g[`${side}_rating`], link: !!g[`${side}_id`],
+      extra: g[`${side}_delta`] != null ? ` <span class="delta ${g[`${side}_delta`] >= 0 ? 'up' : 'down'}">${g[`${side}_delta`] >= 0 ? '+' : ''}${g[`${side}_delta`]}</span>` : '' });
+    this.renderPlayers = () => {
+      const bottom = this.board.orientation, top = bottom === 'w' ? 'b' : 'w';
+      const side = (x) => (x === 'w' ? 'white' : 'black');
+      $('#pTop').innerHTML = this.playerHtml(pl(side(top)), top, null);
+      $('#pBottom').innerHTML = this.playerHtml(pl(side(bottom)), bottom, null);
+    };
+    this.renderPlayers();
+    $('#meta').innerHTML = `${g.time_control === 'bot' ? 'vs computer' : g.time_control} · ${g.rated ? 'Rated' : 'Casual'} · ${new Date(g.ended_at).toLocaleString()}`;
+    $('#banner').innerHTML = `<div class="banner result"><div class="res">${g.result}</div><span>${esc(g.reason)}</span>
+      <div class="row"><button class="btn ghost sm" id="pgnBtn">Copy PGN</button><button class="btn ghost sm" id="dlBtn">Download</button></div></div>`;
+    $('#pgnBtn').addEventListener('click', () => { navigator.clipboard?.writeText(g.pgn); toast('PGN copied'); });
+    $('#dlBtn').addEventListener('click', () => {
+      const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([g.pgn], { type: 'application/x-chess-pgn' }));
+      a.download = `chess-arena-${g.id}.pgn`; a.click();
+    });
+  }
+  moves() { return this.mv; }
+  canMove() { return false; }
+}
+async function showArchived(id) {
+  try {
+    const d = await api(`/api/games/${id}`);
+    if (d.live) { currentGame = new OnlineGame(id); return; }
+    currentGame = new ArchivedGame(d.game);
+  } catch (e) { view.innerHTML = `<div class="card center"><h2>${esc(e.message)}</h2><a href="#/">Back to lobby</a></div>`; }
+}
+
+// ---------- bots ----------
+const botStats = () => JSON.parse(localStorage.getItem('botStats') || '{}');
+function pageBots() {
+  const st = botStats();
+  view.innerHTML = `<div class="card"><h2>Play the computer</h2><p class="muted">Bots run right in your browser. Pick an opponent and a color.</p>
+    <div class="bot-grid">${BOTS.map((b) => {
+      const s = st[b.id] || { w: 0, l: 0, d: 0 };
+      return `<div class="bot-card"><div class="emoji">${b.emoji}</div><h3>${esc(b.name)} ${s.w ? '<span title="You have beaten this bot">✅</span>' : ''}</h3>
+      <div class="rating">≈ ${b.rating} ${tierBadge(b.rating)}</div><p>${esc(b.description)}</p>
+      <small class="muted">Your record: ${s.w}W ${s.l}L ${s.d}D</small>
+      <div class="row"><a class="btn sm" href="#/bot/${b.id}/w" title="Play White">♔ White</a><a class="btn primary sm" href="#/bot/${b.id}/r">Random</a><a class="btn sm" href="#/bot/${b.id}/b" title="Play Black">♚ Black</a></div></div>`;
+    }).join('')}</div></div>`;
+}
+let worker, reqId = 0;
+function askBot(fen, botId, timeMs) {
+  worker ||= new Worker('/js/bot-worker.js', { type: 'module' });
+  const id = ++reqId;
+  return new Promise((resolve, reject) => {
+    const h = (e) => { if (e.data.id !== id) return; worker.removeEventListener('message', h); e.data.error ? reject(new Error(e.data.error)) : resolve(e.data.move); };
+    worker.addEventListener('message', h);
+    worker.postMessage({ id, fen, botId, timeMs });
+  });
+}
+class BotGame extends GameView {
+  constructor(bot, color) {
+    super({ online: false });
+    this.bot = bot; this.color = color; this.chess = new Chess(); this.over = null;
+    this.chess.setHeader('White', color === 'w' ? (state.user?.username || 'You') : bot.name);
+    this.chess.setHeader('Black', color === 'b' ? (state.user?.username || 'You') : bot.name);
+    this.board.setOrientation(color);
+    $('#meta').innerHTML = `vs ${bot.emoji} ${esc(bot.name)} (≈${bot.rating}) · unrated`;
+    $('#controls').innerHTML = `<button class="btn ghost" id="undo">↶ Takeback</button><button class="btn ghost" id="hint">💡 Hint</button><button class="btn ghost" id="resign">🏳 Resign</button>`;
+    $('#undo').addEventListener('click', () => this.takeback());
+    $('#hint').addEventListener('click', () => this.hint());
+    $('#resign').addEventListener('click', () => !this.over && confirm('Resign?') && this.end(color === 'w' ? '0-1' : '1-0', 'resignation'));
+    this.sync();
+    sound.start();
+    if (color === 'b') this.botMove();
+  }
+  moves() { return this.chess.history({ verbose: true }); }
+  canMove(turn) { return !this.over && !this.thinking && this.viewPly === null && turn === this.color; }
+  renderPlayers() {
+    const bottom = this.board.orientation, top = bottom === 'w' ? 'b' : 'w';
+    const info = (c) => c === this.color
+      ? { name: state.user?.username || 'You', rating: state.user?.ratings.blitz.rating, link: !!state.user }
+      : { name: `${this.bot.emoji} ${this.bot.name}`, rating: this.bot.rating, extra: this.thinking ? ' <span class="thinking">thinking…</span>' : '' };
+    $('#pTop').innerHTML = this.playerHtml(info(top), top, null);
+    $('#pBottom').innerHTML = this.playerHtml(info(bottom), bottom, null);
+  }
+  sync() {
+    this.viewPly = null;
+    const last = this.moves().at(-1);
+    this.board.setPosition(this.chess.fen(), last || null);
+    this.renderMoves(); this.renderPlayers();
+  }
+  userMove(from, to, promotion) {
+    const m = this.chess.move({ from, to, promotion });
+    sound.forSan(m.san); this.sync();
+    if (!this.checkEnd()) this.botMove();
+  }
+  async botMove() {
+    this.thinking = true; this.renderPlayers();
+    const started = Date.now();
+    const fen = this.chess.fen(), token = (this.token = {});
+    let mv;
+    try { mv = await askBot(fen, this.bot.id); } catch (e) { toast('Bot error: ' + e.message, 'err'); }
+    await new Promise((r) => setTimeout(r, Math.max(0, 350 - (Date.now() - started)))); // feel natural
+    if (token !== this.token || this.over || !currentGame || currentGame !== this) return;
+    this.thinking = false;
+    if (mv) { const m = this.chess.move(mv); sound.forSan(m.san); }
+    this.sync(); this.checkEnd();
+  }
+  async hint() {
+    if (this.over || this.thinking || this.chess.turn() !== this.color) return;
+    $('#hint').disabled = true;
+    const mv = await askBot(this.chess.fen(), 'advanced', 1200).catch(() => null);
+    $('#hint').disabled = false;
+    if (!mv) return;
+    const sqs = [mv.from, mv.to].map((s) => this.board.el.querySelector(`[data-sq="${s}"]`));
+    sqs.forEach((e) => e?.classList.add('hinted'));
+    setTimeout(() => sqs.forEach((e) => e?.classList.remove('hinted')), 2000);
+  }
+  takeback() {
+    if (this.over) return;
+    this.token = null; this.thinking = false;
+    this.chess.undo();
+    if (this.chess.turn() !== this.color) this.chess.undo();
+    this.sync();
+  }
+  checkEnd() {
+    const c = this.chess;
+    if (!c.isGameOver()) return false;
+    if (c.isCheckmate()) this.end(c.turn() === 'w' ? '0-1' : '1-0', 'checkmate');
+    else this.end('1/2-1/2', c.isStalemate() ? 'stalemate' : c.isInsufficientMaterial() ? 'insufficient material' : c.isThreefoldRepetition() ? 'threefold repetition' : '50-move rule');
+    return true;
+  }
+  end(result, reason) {
+    this.over = { result, reason }; this.token = null; this.thinking = false;
+    sound.end();
+    const won = (result === '1-0' && this.color === 'w') || (result === '0-1' && this.color === 'b');
+    const draw = result === '1/2-1/2';
+    const st = botStats(); const s = (st[this.bot.id] ||= { w: 0, l: 0, d: 0 });
+    s[won ? 'w' : draw ? 'd' : 'l']++; localStorage.setItem('botStats', JSON.stringify(st));
+    this.chess.setHeader('Result', result);
+    if (state.user) api('/api/botgame', { method: 'POST', body: JSON.stringify({ pgn: this.chess.pgn(), result, reason, botName: this.bot.name, color: this.color }) }).catch(() => {});
+    $('#controls').innerHTML = '';
+    $('#banner').innerHTML = `<div class="banner result ${won ? 'win' : draw ? '' : 'loss'}"><div class="res">${result}</div><b>${won ? 'You win! 🎉' : draw ? 'Draw' : `${esc(this.bot.name)} wins`}</b><span>${reason}</span>
+      <div class="row"><a class="btn primary sm" href="#/bot/${this.bot.id}/${this.color === 'w' ? 'b' : 'w'}" id="again">Play again</a><a class="btn ghost sm" href="#/bots">Other bots</a></div></div>`;
+    this.renderPlayers();
+  }
+  destroy() { super.destroy(); this.token = null; }
+}
+function pageBotGame(botId, color) {
+  const bot = BOTS.find((b) => b.id === botId);
+  if (!bot) { location.hash = '#/bots'; return; }
+  currentGame = new BotGame(bot, color === 'r' ? (Math.random() < 0.5 ? 'w' : 'b') : color);
+}
+
+// ---------- leaderboard ----------
+async function pageLeaderboard(cat) {
+  const cats = ['bullet', 'blitz', 'rapid'];
+  view.innerHTML = `<div class="card"><div class="row between"><h2>Leaderboard</h2>
+    <div class="tabs">${cats.map((c) => `<a href="#/leaderboard/${c}" class="${c === cat ? 'active' : ''}">${c}</a>`).join('')}</div></div>
+    <div id="lb"><span class="spinner"></span></div>
+    <details class="tiers"><summary>Rank tiers</summary><div class="tier-list">${[0, 900, 1200, 1500, 1800, 2100, 2400].map((r) => `<div>${tierBadge(r)} <small>${r}+</small></div>`).join('')}</div></details></div>`;
+  try {
+    const { players } = await api(`/api/leaderboard/${cat}`);
+    $('#lb').innerHTML = players.length ? `<table class="table"><thead><tr><th>#</th><th>Player</th><th>Rating</th><th>Tier</th><th>Games</th><th>W / L / D</th><th>Peak</th></tr></thead><tbody>
+      ${players.map((p) => `<tr class="${p.username === state.user?.username ? 'me' : ''}"><td>${p.rank <= 3 ? ['🥇', '🥈', '🥉'][p.rank - 1] : p.rank}</td>
+      <td><a href="#/u/${esc(p.username)}">${esc(p.username)}</a></td><td><b>${p.rating}</b>${p.games < 20 ? '<sup>?</sup>' : ''}</td><td>${tierBadge(p.rating)}</td>
+      <td>${p.games}</td><td>${p.wins} / ${p.losses} / ${p.draws}</td><td>${p.peak}</td></tr>`).join('')}</tbody></table>`
+      : `<p class="muted">No rated ${cat} games yet. Be the first on the board!</p>`;
+  } catch (e) { $('#lb').textContent = e.message; }
+}
+
+// ---------- profile ----------
+async function pageProfile(name) {
+  view.innerHTML = '<div class="card center"><span class="spinner"></span></div>';
+  try {
+    const { user: u, games } = await api(`/api/users/${encodeURIComponent(name)}`);
+    const resultFor = (g) => {
+      const white = g.white_id === u.id;
+      if (g.result === '1/2-1/2') return ['½', 'draw'];
+      return (g.result === '1-0') === white ? ['W', 'win'] : ['L', 'loss'];
+    };
+    view.innerHTML = `<div class="profile">
+      <div class="card"><h2>${esc(u.username)} ${u.online ? '<span class="online">● online</span>' : ''}</h2><p class="muted">Member since ${new Date(u.createdAt).toLocaleDateString()}</p>${myRatingsHtml(u).replace('Your ratings', 'Ratings')}</div>
+      <div class="card"><h2>Recent games</h2>${games.length ? `<table class="table"><thead><tr><th></th><th>White</th><th>Black</th><th>Result</th><th>Type</th><th>When</th></tr></thead><tbody>
+      ${games.map((g) => { const [r, cls] = resultFor(g); const d = g.white_id === u.id ? g.white_delta : g.black_delta; return `<tr class="click" data-id="${g.id}">
+        <td><span class="res-badge ${cls}">${r}</span></td><td>${esc(g.white_name)}${g.white_rating ? ` <small>${g.white_rating}</small>` : ''}</td>
+        <td>${esc(g.black_name)}${g.black_rating ? ` <small>${g.black_rating}</small>` : ''}</td>
+        <td>${g.result} <small class="muted">${esc(g.reason)}</small></td>
+        <td>${g.time_control === 'bot' ? 'bot' : g.time_control}${g.rated ? ` · rated ${d != null ? `<span class="delta ${d >= 0 ? 'up' : 'down'}">${d >= 0 ? '+' : ''}${d}</span>` : ''}` : ''}</td>
+        <td class="muted">${ago(g.ended_at)}</td></tr>`; }).join('')}</tbody></table>` : '<p class="muted">No games yet.</p>'}</div></div>`;
+    view.querySelectorAll('tr.click').forEach((tr) => tr.addEventListener('click', () => (location.hash = `#/game/${tr.dataset.id}`)));
+  } catch (e) { view.innerHTML = `<div class="card center"><h2>${esc(e.message)}</h2></div>`; }
+}
+
+// ---------- auth ----------
+function pageAuth(mode) {
+  const reg = mode === 'register';
+  view.innerHTML = `<div class="card narrow center"><h2>${reg ? 'Create your account' : 'Welcome back'}</h2>
+    <form id="authForm" class="form"><input name="username" placeholder="Username" autocomplete="username" required minlength="3" maxlength="20">
+    <input name="password" type="password" placeholder="Password" autocomplete="${reg ? 'new-password' : 'current-password'}" required minlength="6">
+    <button class="btn primary big">${reg ? 'Sign up' : 'Log in'}</button><p class="err" id="authErr"></p></form>
+    <p class="muted">${reg ? 'Already have an account? <a href="#/login">Log in</a>' : 'New here? <a href="#/register">Create an account</a>'}</p></div>`;
+  $('#authForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const f = e.target;
+    try {
+      const d = await api(`/api/${reg ? 'register' : 'login'}`, { method: 'POST', body: JSON.stringify({ username: f.username.value.trim(), password: f.password.value }) });
+      state.token = d.token; state.user = d.user; localStorage.setItem('token', d.token);
+      renderAccount(); connectSocket(); toast(reg ? `Welcome, ${d.user.username}!` : 'Logged in'); location.hash = '#/';
+    } catch (err) { $('#authErr').textContent = err.message; }
+  });
+}
+
+window.addEventListener('hashchange', () => { if (state.user && (currentPage === 'lobby' || currentPage === 'profile')) loadMe(); });
+
+await loadMe();
+connectSocket();
+route();
