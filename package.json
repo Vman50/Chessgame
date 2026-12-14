@@ -5,7 +5,7 @@
   "main": "server/index.js",
   "scripts": {
     "start": "node --no-warnings=ExperimentalWarning server/index.js",
-    "test": "node test/engine.test.mjs && node --no-warnings=ExperimentalWarning test/server.test.mjs"
+    "test": "node test/engine.test.mjs && node test/abilities.test.mjs && node --no-warnings=ExperimentalWarning test/server.test.mjs"
   },
   "keywords": [],
   "author": "",

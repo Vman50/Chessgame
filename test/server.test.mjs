@@ -102,5 +102,68 @@ const flagged = await new Promise((resolve) => {
 assert.equal(flagged.result.result, '0-1'); assert.equal(flagged.result.reason, 'timeout');
 console.log('✓ flag on timeout');
 
+// --- economy: starting credits, unlock, demo purchase, daily bonus
+const auth = (t) => ({ authorization: `Bearer ${t}`, 'content-type': 'application/json' });
+const me = async (t) => (await fetch(base + '/api/me', { headers: auth(t) }).then((r) => r.json())).user.wallet;
+let wal = await me(bob.token);
+assert.ok(wal.owned.includes('reinforce') && !wal.owned.includes('shield'));
+const bobStart = wal.credits;
+assert.ok(bobStart >= 100);
+assert.ok((await post('/api/abilities/meteor/unlock', {}, bob.token)).error, 'premium ability needs pass');
+assert.ok((await post('/api/abilities/teleport/unlock', {}, bob.token)).error, 'too expensive');
+const ul = await post('/api/abilities/shield/unlock', {}, bob.token);
+assert.equal(ul.wallet.credits, bobStart - 60); assert.ok(ul.wallet.owned.includes('shield'));
+const daily = await post('/api/daily', {}, bob.token);
+assert.equal(daily.amount, 25);
+assert.ok((await post('/api/daily', {}, bob.token)).error, 'daily only once');
+const co = await post('/api/checkout', { product: 'arena_pass' }, bob.token);
+assert.ok(co.demo && co.id);
+const conf = await post(`/api/purchases/${co.id}/demo-confirm`, {}, bob.token);
+assert.equal(conf.wallet.premium, true); assert.ok(conf.wallet.owned.includes('meteor'));
+await post(`/api/purchases/${co.id}/demo-confirm`, {}, bob.token);
+assert.equal((await me(bob.token)).credits, bobStart - 60 + 25 + 1000, 'purchase fulfilled exactly once');
+assert.ok((await post('/api/checkout', { product: 'arena_pass' }, bob.token)).error, 'pass only once');
+assert.equal((await fetch(base + '/api/stripe/webhook', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })).status, 400);
+console.log('✓ credits, unlocks, daily bonus, demo purchase, webhook rejects unsigned');
+
+// --- chaos game over sockets: abilities charge credits, are validated, and are logged
+const ch3 = await emit(A, 'challenge:create', { tc: '10+0', color: 'w', mode: 'chaos' });
+const gch = once(A, 'game:start');
+const id5 = (await emit(B, 'challenge:accept', { code: ch3.code })).id;
+await gch;
+const w5 = await emit(A, 'game:watch', { id: id5 }); await emit(B, 'game:watch', { id: id5 });
+assert.equal(w5.state.mode, 'chaos'); assert.equal(w5.color, 'w');
+const aliceBefore = (await me(alice.token)).credits;
+assert.match((await emit(A, 'game:ability', { id: id5, ability: 'shield', targets: ['d1'] })).error, /not unlocked/);
+assert.ok((await emit(A, 'game:ability', { id: id5, ability: 'reinforce', targets: ['e4'] })).error, 'occupied/invalid square rejected');
+assert.equal((await me(alice.token)).credits, aliceBefore, 'no charge for invalid use');
+const upd = once(B, 'game:update', (u) => u.move?.ability);
+assert.ok((await emit(A, 'game:ability', { id: id5, ability: 'reinforce', targets: ['a3'] })).ok);
+const u5 = (await upd).state;
+assert.equal(u5.turn, 'b'); assert.equal(u5.moves.at(-1).kind, 'ability');
+assert.equal((await me(alice.token)).credits, aliceBefore - 5);
+// bob (premium) shields a piece as a free action, then still moves
+assert.ok((await emit(B, 'game:ability', { id: id5, ability: 'shield', targets: ['e7'] })).ok);
+assert.equal((await emit(B, 'game:ability', { id: id5, ability: 'meteor', targets: ['d5'] })).error !== undefined, true, 'one ability per turn');
+const { state: s5 } = await emit(B, 'game:watch', { id: id5 });
+assert.equal(s5.turn, 'b'); assert.ok(s5.chaos.effects.some((e) => e.type === 'shield' && e.square === 'e7'));
+// play to 10+ plies then resign for rewards
+const seq = [[B, 'e7', 'e5'], [A, 'e2', 'e4'], [B, 'd7', 'd5'], [A, 'd2', 'd4'], [B, 'c7', 'c5'], [A, 'c2', 'c4'], [B, 'a7', 'a5'], [A, 'h2', 'h4'], [B, 'h7', 'h5']];
+for (const [sk, from, to] of seq) { const r = await emit(sk, 'game:move', { id: id5, from, to }); assert.ok(r.ok, `${from}-${to}: ${r.error}`); }
+const end5 = once(A, 'game:update', (u) => u.state.result);
+A.emit('game:resign', { id: id5 });
+const e5 = (await end5).state;
+assert.equal(e5.result.result, '0-1'); assert.equal(e5.rewards.w, 15); assert.equal(e5.rewards.b, 60, 'premium doubles 30');
+const arch5 = await get(`/api/games/${id5}`);
+assert.ok(arch5.live || Array.isArray(arch5.game.log));
+assert.ok((await get('/api/leaderboard/chaos')).players.length === 0, 'casual chaos game is unrated');
+console.log('✓ chaos game: ability validation, charging, free actions, rewards', e5.rewards);
+
+// --- bot win rewards are capped per day
+let total = 0;
+for (let i = 0; i < 5; i++) total += (await post('/api/botgame', { pgn: '1. e4 *', result: '1-0', reason: 'checkmate', botName: 'Gus', botId: 'expert', color: 'w' }, alice.token)).earned;
+assert.equal(total, 60);
+console.log('✓ bot rewards capped at 60/day');
+
 for (const s of [A, B, G]) s.close();
 http.close(); console.log('All server tests passed'); process.exit(0);

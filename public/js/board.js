@@ -8,6 +8,8 @@ export class Board {
   /**
    * opts.onMove(from, to, promotion) -> called for a legal user move
    * opts.canMove(color) -> whether the user may move pieces of `color` right now
+   * opts.filterMoves(moves) -> optional extra rules (Chaos mode: frozen/shielded pieces)
+   * opts.effects() -> optional [{ type: 'shield'|'freeze', square }] drawn as badges
    */
   constructor(el, opts = {}) {
     this.el = el; this.opts = opts;
@@ -34,13 +36,26 @@ export class Board {
     if (this.orientation === 'b') { ranks.reverse(); files.reverse(); }
     return ranks.flatMap((r) => files.map((f) => f + r));
   }
-  legalFrom(sq) { return this.chess.moves({ square: sq, verbose: true }); }
+  legalFrom(sq) {
+    const ms = this.chess.moves({ square: sq, verbose: true });
+    return this.opts.filterMoves ? this.opts.filterMoves(ms, this.chess) : ms;
+  }
+  /** Targeting mode for abilities: highlight `squares`, call onPick(square) when one is clicked. */
+  setTargets(squares, onPick, picked = []) {
+    this.targeting = squares ? { squares: new Set(squares), onPick, picked: new Set(picked) } : null;
+    this.selected = null;
+    this.render();
+  }
   movableColor() { return this.opts.canMove ? this.opts.canMove(this.chess.turn()) && this.chess.turn() : null; }
 
   render() {
     const board = this.chess;
     const targets = this.selected ? this.legalFrom(this.selected) : [];
     const kingInCheck = board.inCheck() ? this.findKing(board.turn()) : null;
+    const fx = new Map();
+    for (const e of this.opts.effects?.() || []) fx.set(e.square, [...(fx.get(e.square) || []), e.type]);
+    const tg = this.targeting;
+    this.el.classList.toggle('targeting', !!tg);
     const html = [];
     for (const sq of this.squares()) {
       const fi = FILES.indexOf(sq[0]), ri = +sq[1];
@@ -50,6 +65,9 @@ export class Board {
       if (this.lastMove && (this.lastMove.from === sq || this.lastMove.to === sq)) cls.push('last');
       if (this.selected === sq) cls.push('sel');
       if (kingInCheck === sq) cls.push('check');
+      if (tg?.squares.has(sq)) cls.push('target');
+      if (tg?.picked.has(sq)) cls.push('picked');
+      for (const t of fx.get(sq) || []) cls.push(`fx-${t}`);
       const t = targets.find((m) => m.to === sq);
       if (t) cls.push(p ? 'hint-cap' : 'hint');
       const showRank = sq[0] === (this.orientation === 'w' ? 'a' : 'h');
@@ -57,7 +75,8 @@ export class Board {
       html.push(`<div class="${cls.join(' ')}" data-sq="${sq}">` +
         (showRank ? `<span class="coord r">${sq[1]}</span>` : '') +
         (showFile ? `<span class="coord f">${sq[0]}</span>` : '') +
-        (p ? `<span class="pc ${p.color}">${GLYPH[p.type]}︎</span>` : '') + '</div>');
+        (p ? `<span class="pc ${p.color}">${GLYPH[p.type]}︎</span>` : '') +
+        (fx.get(sq) || []).map((t) => `<span class="fx">${t === 'shield' ? '🛡️' : '❄️'}</span>`).join('') + '</div>');
     }
     this.el.innerHTML = html.join('');
   }
@@ -70,6 +89,7 @@ export class Board {
     const sqEl = e.target.closest('.sq');
     if (!sqEl || e.button > 0) return;
     const sq = sqEl.dataset.sq;
+    if (this.targeting) { if (this.targeting.squares.has(sq)) this.targeting.onPick(sq); return; }
     const p = this.chess.get(sq);
     const color = this.movableColor();
     // second click on a target square completes the move

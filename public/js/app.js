@@ -3,6 +3,8 @@ import { Chess } from '/vendor/chess.js';
 import { Board } from './board.js';
 import { sound } from './sound.js';
 import { BOTS } from './engine.js';
+import * as chaos from './abilities.js';
+const ABIL = Object.fromEntries(chaos.ABILITIES.map((a) => [a.id, a]));
 
 // ---------- helpers ----------
 const $ = (s, el = document) => el.querySelector(s);
@@ -43,6 +45,7 @@ function connectSocket() {
   socket.on('game:start', ({ id }) => { sound.start(); location.hash = `#/game/${id}`; });
   socket.on('game:active', ({ id }) => { if (!location.hash.startsWith('#/game/')) toast('You have a game in progress — rejoining'), (location.hash = `#/game/${id}`); });
   socket.on('queue:status', (s) => { state.queue = s.searching ? s : null; renderQueueBar(); });
+  socket.on('wallet', (w) => { if (state.user) { state.user.wallet = w; renderAccount(); currentGame?.renderAbilities?.(); if (currentPage === 'shop') renderShopWallet(); } });
   socket.on('lobby', (l) => { state.lobby = l; if (currentPage === 'lobby') renderLiveList(); });
   socket.on('connect', () => { if (currentGame?.online) currentGame.watch(); });
 }
@@ -56,7 +59,8 @@ async function loadMe() {
 function renderAccount() {
   const u = state.user;
   $('#account').innerHTML = u
-    ? `<a href="#/u/${esc(u.username)}" class="me">${esc(u.username)} <small>${u.ratings.blitz.rating}</small></a> <button class="btn ghost sm" id="logout">Log out</button>`
+    ? `<a href="#/shop" class="credits-pill" title="Your credits">🪙 ${u.wallet?.credits ?? 0}</a>
+       <a href="#/u/${esc(u.username)}" class="me ${u.wallet?.premium ? 'gold-name' : ''}">${u.wallet?.premium ? '👑 ' : ''}${esc(u.username)} <small>${u.ratings.blitz.rating}</small></a> <button class="btn ghost sm" id="logout">Log out</button>`
     : `<a class="btn sm" href="#/login">Log in</a> <a class="btn primary sm" href="#/register">Sign up</a>`;
   $('#logout')?.addEventListener('click', async () => {
     await api('/api/logout', { method: 'POST' }).catch(() => {});
@@ -76,7 +80,8 @@ let currentPage = null, currentGame = null;
 const routes = [
   [/^#?\/?$/, pageLobby, 'lobby'],
   [/^#\/bots$/, pageBots, 'bots'],
-  [/^#\/bot\/(\w+)\/([wbr])$/, pageBotGame, 'bots'],
+  [/^#\/bot\/(\w+)\/([wbr])(?:\/(chaos))?$/, pageBotGame, 'bots'],
+  [/^#\/shop(?:\?purchase=([\w-]+))?$/, pageShop, 'shop'],
   [/^#\/game\/([\w-]+)$/, pageGame, 'game'],
   [/^#\/c\/([\w-]+)$/, pageChallenge, 'lobby'],
   [/^#\/leaderboard\/(\w+)$/, pageLeaderboard, 'leaderboard'],
@@ -85,6 +90,7 @@ const routes = [
 ];
 function route() {
   currentGame?.destroy(); currentGame = null;
+  view.onclick = null;
   const h = location.hash || '#/';
   for (const [re, fn, name] of routes) {
     const m = h.match(re);
@@ -103,14 +109,19 @@ window.addEventListener('hashchange', route);
 const TCS = [['1+0', 'Bullet'], ['2+1', 'Bullet'], ['3+0', 'Blitz'], ['3+2', 'Blitz'], ['5+0', 'Blitz'], ['10+0', 'Rapid'], ['15+10', 'Rapid']];
 function pageLobby() {
   const rated = localStorage.getItem('rated') !== 'false' && !!state.user;
+  const mode = getMode();
+  const daily = state.user?.wallet?.dailyAvailable;
   view.innerHTML = `
+  ${daily ? `<div class="daily"><span>🎁 <b>Daily bonus ready!</b> Claim your free credits.</span><button class="btn primary sm" id="claimDaily">Claim</button></div>` : ''}
   <div class="lobby">
     <section class="card">
-      <div class="row between"><h2>Quick pairing</h2>
+      <div class="row between"><div class="row"><h2 style="margin:0">Quick pairing</h2>
+        <div class="mode-tabs"><button data-mode="classic" class="${mode === 'classic' ? 'active' : ''}">♟ Classic</button><button data-mode="chaos" class="chaos ${mode === 'chaos' ? 'active' : ''}">⚡ Chaos</button></div></div>
         <label class="toggle ${state.user ? '' : 'disabled'}" title="${state.user ? '' : 'Log in to play rated games'}">
           <input type="checkbox" id="rated" ${rated ? 'checked' : ''} ${state.user ? '' : 'disabled'}> Rated</label></div>
       <div class="tc-grid">${TCS.map(([tc, cat]) => `<button class="tc" data-tc="${tc}"><b>${tc}</b><span>${cat}</span></button>`).join('')}
         <button class="tc alt" id="customBtn"><b>Friend</b><span>Challenge link</span></button></div>
+      ${mode === 'chaos' ? `<p class="chaos-note">⚡ <b>Chaos mode:</b> spend credits on abilities mid-game — snipe with bishops, freeze pieces, teleport, call down meteors. Up to ${chaos.MAX_USES} abilities per game. Separate <b>Chaos</b> rating. <a href="#/shop">Unlock abilities →</a></p>` : ''}
       <div id="queueBar"></div>
       ${state.user ? '' : '<p class="muted">Playing as a guest. <a href="#/register">Create an account</a> to play rated games, climb the leaderboard and keep your game history.</p>'}
     </section>
@@ -125,14 +136,21 @@ function pageLobby() {
     ${state.user ? `<section class="card">${myRatingsHtml(state.user)}</section>` : ''}
   </div>`;
   $('#rated')?.addEventListener('change', (e) => localStorage.setItem('rated', e.target.checked));
+  view.querySelectorAll('[data-mode]').forEach((b) => b.addEventListener('click', () => { localStorage.setItem('mode', b.dataset.mode); pageLobby(); }));
+  $('#claimDaily')?.addEventListener('click', async () => {
+    try { const r = await api('/api/daily', { method: 'POST' }); toast(`+${r.amount} credits! 🪙`); state.user.wallet.dailyAvailable = false; state.user.wallet.credits = r.credits; renderAccount(); $('.daily')?.remove(); }
+    catch (e) { toast(e.message, 'err'); }
+  });
   view.querySelectorAll('.tc[data-tc]').forEach((b) => b.addEventListener('click', () => {
     if (state.queue?.tc === b.dataset.tc) return socket.emit('queue:leave');
-    socket.emit('queue:join', { tc: b.dataset.tc, rated: !!$('#rated')?.checked });
+    if (getMode() === 'chaos' && !state.user) return toast('Log in to play Chaos mode', 'err');
+    socket.emit('queue:join', { tc: b.dataset.tc, rated: !!$('#rated')?.checked, mode: getMode() });
   }));
   $('#customBtn').addEventListener('click', challengeDialog);
   renderQueueBar();
   api('/api/live').then((d) => { state.lobby = { games: d.games, online: d.stats.online, playing: d.stats.playing }; state.stats = d.stats; renderLiveList(); });
 }
+const getMode = () => (localStorage.getItem('mode') === 'chaos' ? 'chaos' : 'classic');
 function myRatingsHtml(u) {
   return `<h2>Your ratings</h2><div class="rating-cards">${Object.values(u.ratings).map((r) => `
     <div class="rating-card"><span class="cat">${r.category}</span><b>${r.rating}${r.games < 20 ? '<sup title="Provisional">?</sup>' : ''}</b>${tierBadge(r.rating)}
@@ -141,7 +159,7 @@ function myRatingsHtml(u) {
 function renderQueueBar() {
   const el = $('#queueBar'); if (!el) return;
   view.querySelectorAll('.tc').forEach((b) => b.classList.toggle('searching', state.queue?.tc === b.dataset.tc));
-  el.innerHTML = state.queue ? `<div class="queue"><span class="spinner"></span> Searching for a ${state.queue.rated ? 'rated' : 'casual'} ${state.queue.tc} opponent… <button class="btn ghost sm" id="cancelQ">Cancel</button></div>` : '';
+  el.innerHTML = state.queue ? `<div class="queue"><span class="spinner"></span> Searching for a ${state.queue.rated ? 'rated' : 'casual'} ${state.queue.mode === 'chaos' ? '⚡ Chaos ' : ''}${state.queue.tc} opponent… <button class="btn ghost sm" id="cancelQ">Cancel</button></div>` : '';
   $('#cancelQ')?.addEventListener('click', () => socket.emit('queue:leave'));
 }
 function renderLiveList() {
@@ -150,20 +168,21 @@ function renderLiveList() {
   el.innerHTML = l.games.length ? l.games.map((g) => `
     <a class="live-game" href="#/game/${g.id}"><span>${esc(g.white)} ${g.whiteRating ? `<small>${g.whiteRating}</small>` : ''}</span>
     <span class="vs">vs</span><span>${esc(g.black)} ${g.blackRating ? `<small>${g.blackRating}</small>` : ''}</span>
-    <span class="muted">${g.tc}${g.rated ? ' · rated' : ''} · move ${Math.ceil(g.moves / 2)}</span><span class="watch">👁 Watch</span></a>`).join('')
+    <span class="muted">${g.mode === 'chaos' ? '<span class="tag-chaos">⚡ chaos</span> ' : ''}${g.tc}${g.rated ? ' · rated' : ''} · move ${Math.ceil(g.moves / 2)}</span><span class="watch">👁 Watch</span></a>`).join('')
     : '<p class="muted">No games right now — start one!</p>';
 }
 function challengeDialog() {
   const dlg = document.createElement('dialog');
   dlg.innerHTML = `<form method="dialog" class="dlg"><h3>Challenge a friend</h3>
     <label>Time control <select name="tc">${TCS.map(([tc, c]) => `<option ${tc === '5+0' ? 'selected' : ''}>${tc}</option>`).join('')}</select></label>
+    <label>Mode <select name="mode"><option value="classic">♟ Classic</option><option value="chaos" ${getMode() === 'chaos' ? 'selected' : ''}>⚡ Chaos (abilities)</option></select></label>
     <label>Your color <select name="color"><option value="random">Random</option><option value="w">White</option><option value="b">Black</option></select></label>
     <label class="toggle ${state.user ? '' : 'disabled'}"><input type="checkbox" name="rated" ${state.user ? '' : 'disabled'}> Rated</label>
     <div class="row end"><button class="btn ghost" value="cancel">Cancel</button><button class="btn primary" value="ok">Create link</button></div></form>`;
   document.body.appendChild(dlg); dlg.showModal();
   dlg.addEventListener('close', () => {
     const f = dlg.querySelector('form');
-    if (dlg.returnValue === 'ok') socket.emit('challenge:create', { tc: f.tc.value, color: f.color.value, rated: f.rated.checked }, (r) => {
+    if (dlg.returnValue === 'ok') socket.emit('challenge:create', { tc: f.tc.value, color: f.color.value, rated: f.rated.checked, mode: f.mode.value }, (r) => {
       if (r.error) return toast(r.error, 'err');
       location.hash = `#/c/${r.code}`;
     });
@@ -176,12 +195,12 @@ function pageChallenge(code) {
     if (c.error) { view.innerHTML = `<div class="card center"><h2>${esc(c.error)}</h2><a href="#/">Back to lobby</a></div>`; return; }
     const url = `${location.origin}/#/c/${code}`;
     view.innerHTML = c.mine ? `
-      <div class="card center narrow"><h2>Challenge created</h2><p>${c.tc} · ${c.rated ? 'Rated' : 'Casual'} · you play ${c.color === 'random' ? 'a random color' : c.color === 'w' ? 'White' : 'Black'}</p>
+      <div class="card center narrow"><h2>Challenge created</h2><p>${c.mode === 'chaos' ? '⚡ Chaos · ' : ''}${c.tc} · ${c.rated ? 'Rated' : 'Casual'} · you play ${c.color === 'random' ? 'a random color' : c.color === 'w' ? 'White' : 'Black'}</p>
       <p>Send this link to your opponent. The game starts as soon as they open it and accept.</p>
       <div class="copy"><input readonly value="${url}" id="cl"><button class="btn primary" id="copy">Copy</button></div>
       <p class="muted"><span class="spinner"></span> Waiting for opponent… (keep this tab open)</p>
       <button class="btn ghost" id="cancel">Cancel challenge</button></div>`
-      : `<div class="card center narrow"><h2>${esc(c.creator)} challenges you!</h2><p>${c.tc} · ${c.rated ? 'Rated' : 'Casual'}</p>
+      : `<div class="card center narrow"><h2>${esc(c.creator)} challenges you!</h2><p>${c.mode === 'chaos' ? '⚡ Chaos · ' : ''}${c.tc} · ${c.rated ? 'Rated' : 'Casual'}</p>
       <button class="btn primary big" id="accept">Accept & play</button></div>`;
     $('#copy')?.addEventListener('click', () => { navigator.clipboard?.writeText(url); $('#cl').select(); toast('Link copied'); });
     $('#cancel')?.addEventListener('click', () => { socket.emit('challenge:cancel', { code }); location.hash = '#/'; });
@@ -199,6 +218,7 @@ class GameView {
         <div class="player top" id="pTop"></div>
         <div class="board-wrap"><div id="board"></div><div id="overlay"></div></div>
         <div class="player bottom" id="pBottom"></div>
+        <div id="abilityPanel"></div>
       </div>
       <aside class="side">
         <div class="card moves-card">
@@ -220,6 +240,13 @@ class GameView {
     this.board = new Board($('#board'), {
       canMove: (turn) => this.canMove(turn),
       onMove: (from, to, promo, m) => this.userMove(from, to, promo, m),
+      filterMoves: (ms, c) => {
+        const st = this.chaosState?.();
+        if (!st) return ms;
+        const legal = chaos.legalMoves(c, st);
+        return ms.filter((m) => legal.some((l) => l.from === m.from && l.to === m.to));
+      },
+      effects: () => (this.viewPly === null ? this.chaosEffects?.() || [] : []),
     });
     this.viewPly = null; // null = live
     view.querySelector('.nav-btns').addEventListener('click', (e) => {
@@ -232,25 +259,42 @@ class GameView {
     });
     this._key = (e) => {
       if (e.target.tagName === 'INPUT') return;
+      if (e.key === 'Escape' && this.targeting) { this.cancelTargeting(); return; }
       const map = { ArrowLeft: 'prev', ArrowRight: 'next', ArrowUp: 'first', ArrowDown: 'last', f: 'flip' };
       const n = map[e.key]; if (n) { e.preventDefault(); view.querySelector(`[data-n="${n}"]`)?.click(); }
     };
     window.addEventListener('keydown', this._key);
+    view.onclick = (e) => { if (e.target.id === 'abCancel') { e.preventDefault(); this.cancelTargeting(); } };
     $('#moves').addEventListener('click', (e) => { const p = e.target.dataset.ply; if (p) this.goto(+p); });
   }
   destroy() { this.board.destroy(); window.removeEventListener('keydown', this._key); clearInterval(this.tick); }
   goto(ply) {
     const total = this.moves().length;
+    this.cancelTargeting?.();
     this.viewPly = ply >= total ? null : ply;
-    const c = new Chess();
     const mv = this.moves();
-    for (let i = 0; i < ply; i++) c.move(mv[i].san);
-    this.board.setPosition(c.fen(), ply > 0 ? mv[ply - 1] : null);
+    const e = mv[ply - 1];
+    const fen = ply === 0 ? new Chess().fen() : e.fen || e.after;
+    this.board.setPosition(fen, e?.from ? e : null);
     this.renderMoves();
+    this.renderAbilities?.();
   }
   renderMoves() {
     const mv = this.moves(); const cur = this.viewPly ?? mv.length;
     let h = '';
+    if (mv.some((m) => m.kind === 'ability' || m.extra) || this.isChaos) {
+      let n = 0;
+      mv.forEach((m, i) => {
+        if (m.kind === 'ability') h += `<span data-ply="${i + 1}" class="ab ${cur === i + 1 ? 'cur' : ''}">${esc(m.text)}</span>`;
+        else {
+          if (m.by === 'w' || (m.by === 'b' && i === 0)) h += `<span class="num">${++n}.</span>`;
+          h += `<span data-ply="${i + 1}" class="${cur === i + 1 ? 'cur' : ''}">${m.san}${m.extra ? '⚡' : ''}</span>`;
+        }
+      });
+      const el = $('#moves'); el.classList.add('flat'); el.innerHTML = h || '<p class="muted">No moves yet</p>';
+      if (this.viewPly === null) el.scrollTop = el.scrollHeight;
+      return;
+    }
     for (let i = 0; i < mv.length; i += 2) {
       h += `<div class="mrow"><span class="num">${i / 2 + 1}.</span>` +
         `<span data-ply="${i + 1}" class="${cur === i + 1 ? 'cur' : ''}">${mv[i].san}</span>` +
@@ -267,6 +311,65 @@ class GameView {
       <span class="captured">${capt}</span></div>
       ${clockMs != null ? `<div class="clock ${active ? 'active' : ''} ${clockMs < 20000 ? 'low' : ''}">${fmtClock(clockMs)}</div>` : ''}`;
   }
+  // ----- Chaos abilities (shared by online and bot games) -----
+  // Subclasses provide: chaosState(), liveChess(), myColor(), abilitiesBlocked() -> reason|null, sendAbility(id, targets)
+  renderAbilities() {
+    const el = $('#abilityPanel'); if (!el) return;
+    if (!this.isChaos || !this.myColor()) { el.innerHTML = ''; return; }
+    const w = state.user?.wallet;
+    if (!w) { el.innerHTML = '<div class="card ability-panel"><a href="#/login">Log in</a> to use abilities.</div>'; return; }
+    const st = this.chaosState(), color = this.myColor(), chess = this.liveChess();
+    const blocked = this.abilitiesBlocked();
+    const used = st.uses[color];
+    el.innerHTML = `<div class="card ability-panel"><div class="head"><span>⚡ Abilities · ${used}/${chaos.MAX_USES} used</span><span class="reward">🪙 ${w.credits}</span></div>
+      <div class="ability-bar">${chaos.ABILITIES.map((a) => {
+        const owned = w.owned.includes(a.id);
+        const why = !owned ? (a.premium ? 'Arena Pass ability — see the shop' : `Locked — unlock for ${a.unlock} credits in the shop`)
+          : w.credits < a.cost ? `Need ${a.cost} credits` : blocked || chaos.canUseAbility(chess, st, color, a.id);
+        return `<button class="ability-btn ${owned ? '' : 'locked'} ${this.targeting?.id === a.id ? 'active' : ''}" data-ab="${a.id}" ${why && this.targeting?.id !== a.id ? 'disabled' : ''}
+          title="${esc(a.name)} (${a.cost} credits)${a.freeAction ? ' · free action' : ''}\n${esc(a.description)}${why ? `\n⛔ ${esc(why)}` : ''}">
+          <span class="c">${a.cost}</span><span class="e">${a.emoji}</span><span class="n">${esc(a.name)}</span></button>`;
+      }).join('')}</div><div class="ability-hint" id="abHint">${this.targeting ? this.targetHint() : ''}</div></div>`;
+    el.querySelectorAll('[data-ab]').forEach((b) => b.addEventListener('click', () => this.startAbility(b.dataset.ab)));
+  }
+  startAbility(id) {
+    if (this.targeting?.id === id) return this.cancelTargeting();
+    const a = ABIL[id];
+    this.targeting = { id, picked: [] };
+    if (a.picks === 0) {
+      if (confirm(`Use ${a.emoji} ${a.name} for ${a.cost} credits?\n${a.description}`)) this.finishAbility();
+      else this.cancelTargeting();
+      return;
+    }
+    this.nextTarget();
+  }
+  nextTarget() {
+    const t = this.targeting;
+    const opts = chaos.targetOptions(this.liveChess(), this.chaosState(), this.myColor(), t.id, t.picked);
+    if (!opts.length) { toast('No valid targets', 'err'); return this.cancelTargeting(); }
+    this.board.setTargets(opts, (sq) => {
+      t.picked.push(sq);
+      if (t.picked.length >= ABIL[t.id].picks) this.finishAbility();
+      else this.nextTarget();
+    }, t.picked);
+    this.renderAbilities();
+  }
+  targetHint() {
+    const a = ABIL[this.targeting.id];
+    return `${a.emoji} <b>${esc(a.name)}</b>: ${a.picks ? `pick square ${this.targeting.picked.length + 1} of ${a.picks}` : ''} — ${esc(a.description)} <a href="#" id="abCancel">cancel (Esc)</a>`;
+  }
+  finishAbility() {
+    const { id, picked } = this.targeting;
+    this.cancelTargeting();
+    this.sendAbility(id, picked);
+  }
+  cancelTargeting() {
+    if (!this.targeting) return;
+    this.targeting = null;
+    this.board.setTargets(null);
+    this.renderAbilities();
+  }
+
   /** pieces captured BY `color`, plus material lead */
   captured(color) {
     const val = { p: 1, n: 3, b: 3, r: 5, q: 9 }, glyph = { p: '♟', n: '♞', b: '♝', r: '♜', q: '♛' };
@@ -297,7 +400,8 @@ class OnlineGame extends GameView {
       if (s.id !== this.id) return;
       const wasOver = !!this.s?.result;
       this.apply(s);
-      if (move) sound.forSan(move.san);
+      if (move?.ability) { sound.ability(); if (move.by !== this.color) toast(`Opponent used ${move.text}`); }
+      else if (move) sound.forSan(move.san);
       if (s.result && !wasOver) sound.end();
     };
     this.onChat = (m) => this.addChat(m);
@@ -317,11 +421,26 @@ class OnlineGame extends GameView {
     });
   }
   moves() { return this.s?.moves || []; }
-  canMove(turn) { return !!this.color && !this.s?.result && this.viewPly === null && turn === this.color; }
+  canMove(turn) { return !!this.color && !this.s?.result && this.viewPly === null && !this.targeting && turn === this.color; }
+  get isChaos() { return this.s?.mode === 'chaos'; }
+  chaosState() { return this.s?.chaos?.state || null; }
+  chaosEffects() { return this.s?.chaos?.effects || []; }
+  liveChess() { return new Chess(this.s.fen); }
+  myColor() { return this.color; }
+  abilitiesBlocked() {
+    if (this.s.result) return 'Game over';
+    if (this.viewPly !== null) return 'Go to the latest move first';
+    if (this.s.turn !== this.color) return 'Wait for your turn';
+    return null;
+  }
+  sendAbility(id, targets) {
+    socket.emit('game:ability', { id: this.id, ability: id, targets }, (r) => r.error && toast(r.error, 'err'));
+  }
   apply(s) {
     this.s = s; this.recvAt = Date.now();
-    if (this.viewPly === null) this.board.setPosition(s.fen, s.moves.at(-1) || null);
-    this.renderMoves(); this.renderPlayers(); this.renderControls();
+    if (this.targeting && (s.turn !== this.color || s.result)) this.cancelTargeting();
+    if (this.viewPly === null) { const last = s.moves.at(-1); this.board.setPosition(s.fen, last?.from ? last : null); }
+    this.renderMoves(); this.renderPlayers(); this.renderControls(); this.renderAbilities();
   }
   clockNow(c) {
     const s = this.s; const ms = s.clock[c];
@@ -343,7 +462,7 @@ class OnlineGame extends GameView {
   }
   renderControls() {
     const s = this.s, c = this.color;
-    $('#meta').innerHTML = `${s.tc} · ${s.rated ? 'Rated' : 'Casual'} ${s.category}${c ? '' : ' · <span class="muted">spectating</span>'}`;
+    $('#meta').innerHTML = `${s.mode === 'chaos' ? '<span class="tag-chaos">⚡ chaos</span> ' : ''}${s.tc} · ${s.rated ? 'Rated' : 'Casual'} ${s.category}${c ? '' : ' · <span class="muted">spectating</span>'}`;
     let ctr = '';
     if (c && !s.result) {
       const early = s.moves.length < 2;
@@ -365,6 +484,7 @@ class OnlineGame extends GameView {
       const rc = s.ratingChange && c ? s.ratingChange[c] : null;
       const opp = c === 'w' ? 'b' : 'w';
       banner = `<div class="banner result ${youWon ? 'win' : youLost ? 'loss' : ''}"><div class="res">${result !== '*' ? result : ''}</div><b>${head}</b><span>${reason}</span>
+        ${c && s.rewards?.[c] ? `<span class="reward">+${s.rewards[c]} 🪙 credits</span>` : ''}
         ${rc != null ? `<span>Rating: ${s.ratingChange[c + 'New']} (<span class="delta ${rc >= 0 ? 'up' : 'down'}">${rc >= 0 ? '+' : ''}${rc}</span>)</span>` : ''}
         <div class="row">${c && result !== '*' ? `<button class="btn primary sm" id="rematch" ${s.rematch.includes(c) ? 'disabled' : ''}>${s.rematch.includes(c) ? 'Rematch sent' : s.rematch.includes(opp) ? 'Accept rematch' : 'Rematch'}</button>` : ''}
         <a class="btn ghost sm" href="#/">New game</a></div></div>`;
@@ -392,8 +512,9 @@ function pageGame(id) { currentGame = new OnlineGame(id); }
 class ArchivedGame extends GameView {
   constructor(g) {
     super({ online: false });
-    const c = new Chess(); c.loadPgn(g.pgn);
-    this.g = g; this.mv = c.history({ verbose: true });
+    this.g = g;
+    if (g.log) { this.mv = g.log; this.isChaos = true; }
+    else { const c = new Chess(); c.loadPgn(g.pgn); this.mv = c.history({ verbose: true }); }
     this.goto(this.mv.length);
     const pl = (side) => ({ name: g[`${side}_name`], rating: g[`${side}_rating`], link: !!g[`${side}_id`],
       extra: g[`${side}_delta`] != null ? ` <span class="delta ${g[`${side}_delta`] >= 0 ? 'up' : 'down'}">${g[`${side}_delta`] >= 0 ? '+' : ''}${g[`${side}_delta`]}</span>` : '' });
@@ -404,7 +525,7 @@ class ArchivedGame extends GameView {
       $('#pBottom').innerHTML = this.playerHtml(pl(side(bottom)), bottom, null);
     };
     this.renderPlayers();
-    $('#meta').innerHTML = `${g.time_control === 'bot' ? 'vs computer' : g.time_control} · ${g.rated ? 'Rated' : 'Casual'} · ${new Date(g.ended_at).toLocaleString()}`;
+    $('#meta').innerHTML = `${g.mode === 'chaos' ? '<span class="tag-chaos">⚡ chaos</span> ' : ''}${g.time_control === 'bot' ? 'vs computer' : g.time_control} · ${g.rated ? 'Rated' : 'Casual'} · ${new Date(g.ended_at).toLocaleString()}`;
     $('#banner').innerHTML = `<div class="banner result"><div class="res">${g.result}</div><span>${esc(g.reason)}</span>
       <div class="row"><button class="btn ghost sm" id="pgnBtn">Copy PGN</button><button class="btn ghost sm" id="dlBtn">Download</button></div></div>`;
     $('#pgnBtn').addEventListener('click', () => { navigator.clipboard?.writeText(g.pgn); toast('PGN copied'); });
@@ -428,14 +549,18 @@ async function showArchived(id) {
 const botStats = () => JSON.parse(localStorage.getItem('botStats') || '{}');
 function pageBots() {
   const st = botStats();
-  view.innerHTML = `<div class="card"><h2>Play the computer</h2><p class="muted">Bots run right in your browser. Pick an opponent and a color.</p>
+  const mode = getMode();
+  view.innerHTML = `<div class="card"><div class="row between"><h2 style="margin:0">Play the computer</h2>
+    <div class="mode-tabs"><button data-mode="classic" class="${mode === 'classic' ? 'active' : ''}">♟ Classic</button><button data-mode="chaos" class="chaos ${mode === 'chaos' ? 'active' : ''}">⚡ Chaos</button></div></div>
+    <p class="muted">Bots run right in your browser. Beat them to earn credits${state.user ? '' : ' (log in first)'}.${mode === 'chaos' ? ' In Chaos mode <b>you</b> get abilities — the bots just have to deal with it.' : ''}</p>
     <div class="bot-grid">${BOTS.map((b) => {
       const s = st[b.id] || { w: 0, l: 0, d: 0 };
       return `<div class="bot-card"><div class="emoji">${b.emoji}</div><h3>${esc(b.name)} ${s.w ? '<span title="You have beaten this bot">✅</span>' : ''}</h3>
       <div class="rating">≈ ${b.rating} ${tierBadge(b.rating)}</div><p>${esc(b.description)}</p>
       <small class="muted">Your record: ${s.w}W ${s.l}L ${s.d}D</small>
-      <div class="row"><a class="btn sm" href="#/bot/${b.id}/w" title="Play White">♔ White</a><a class="btn primary sm" href="#/bot/${b.id}/r">Random</a><a class="btn sm" href="#/bot/${b.id}/b" title="Play Black">♚ Black</a></div></div>`;
+      <div class="row">${['w', 'r', 'b'].map((c) => `<a class="btn ${c === 'r' ? 'primary' : ''} sm" href="#/bot/${b.id}/${c}${mode === 'chaos' ? '/chaos' : ''}">${{ w: '♔ White', r: 'Random', b: '♚ Black' }[c]}</a>`).join('')}</div></div>`;
     }).join('')}</div></div>`;
+  view.querySelectorAll('[data-mode]').forEach((b) => b.addEventListener('click', () => { localStorage.setItem('mode', b.dataset.mode); pageBots(); }));
 }
 let worker, reqId = 0;
 function askBot(fen, botId, timeMs) {
@@ -448,23 +573,50 @@ function askBot(fen, botId, timeMs) {
   });
 }
 class BotGame extends GameView {
-  constructor(bot, color) {
+  constructor(bot, color, mode) {
     super({ online: false });
     this.bot = bot; this.color = color; this.chess = new Chess(); this.over = null;
-    this.chess.setHeader('White', color === 'w' ? (state.user?.username || 'You') : bot.name);
-    this.chess.setHeader('Black', color === 'b' ? (state.user?.username || 'You') : bot.name);
+    this.isChaos = mode === 'chaos';
+    this.cs = this.isChaos ? chaos.createChaosState() : null;
+    this.log = []; // chaos games: { kind, by, san|text, from, to, fen, extra }
     this.board.setOrientation(color);
-    $('#meta').innerHTML = `vs ${bot.emoji} ${esc(bot.name)} (≈${bot.rating}) · unrated`;
-    $('#controls').innerHTML = `<button class="btn ghost" id="undo">↶ Takeback</button><button class="btn ghost" id="hint">💡 Hint</button><button class="btn ghost" id="resign">🏳 Resign</button>`;
-    $('#undo').addEventListener('click', () => this.takeback());
+    $('#meta').innerHTML = `${this.isChaos ? '<span class="tag-chaos">⚡ chaos</span> ' : ''}vs ${bot.emoji} ${esc(bot.name)} (≈${bot.rating}) · unrated`;
+    $('#controls').innerHTML = `${this.isChaos ? '' : '<button class="btn ghost" id="undo">↶ Takeback</button>'}<button class="btn ghost" id="hint">💡 Hint</button><button class="btn ghost" id="resign">🏳 Resign</button>`;
+    $('#undo')?.addEventListener('click', () => this.takeback());
     $('#hint').addEventListener('click', () => this.hint());
     $('#resign').addEventListener('click', () => !this.over && confirm('Resign?') && this.end(color === 'w' ? '0-1' : '1-0', 'resignation'));
     this.sync();
     sound.start();
     if (color === 'b') this.botMove();
   }
-  moves() { return this.chess.history({ verbose: true }); }
-  canMove(turn) { return !this.over && !this.thinking && this.viewPly === null && turn === this.color; }
+  moves() { return this.isChaos ? this.log : this.chess.history({ verbose: true }); }
+  canMove(turn) { return !this.over && !this.thinking && !this.targeting && this.viewPly === null && turn === this.color; }
+  // chaos hooks
+  chaosState() { return this.cs; }
+  chaosEffects() { return this.cs ? chaos.effectsView(this.cs) : []; }
+  liveChess() { return new Chess(this.chess.fen()); }
+  myColor() { return this.isChaos ? this.color : null; }
+  abilitiesBlocked() {
+    if (this.over) return 'Game over';
+    if (this.thinking || this.chess.turn() !== this.color) return 'Wait for your turn';
+    if (this.viewPly !== null) return 'Go to the latest move first';
+    return null;
+  }
+  async sendAbility(id, targets) {
+    // validate locally first so credits are only charged for a valid use
+    const dry = chaos.useAbility(new Chess(this.chess.fen()), structuredClone(this.cs), this.color, id, targets);
+    if (dry.error) return toast(dry.error, 'err');
+    try {
+      const r = await api(`/api/abilities/${id}/spend`, { method: 'POST' });
+      state.user.wallet.credits = r.credits; renderAccount();
+    } catch (e) { return toast(e.message, 'err'); }
+    const res = chaos.useAbility(this.chess, this.cs, this.color, id, targets);
+    if (res.error) return toast(res.error, 'err');
+    sound.ability();
+    this.log.push({ kind: 'ability', by: this.color, text: res.text, fen: this.chess.fen() });
+    this.sync();
+    if (!this.checkEnd() && res.endsTurn) this.botMove();
+  }
   renderPlayers() {
     const bottom = this.board.orientation, top = bottom === 'w' ? 'b' : 'w';
     const info = (c) => c === this.color
@@ -476,16 +628,29 @@ class BotGame extends GameView {
   sync() {
     this.viewPly = null;
     const last = this.moves().at(-1);
-    this.board.setPosition(this.chess.fen(), last || null);
-    this.renderMoves(); this.renderPlayers();
+    this.board.setPosition(this.chess.fen(), last?.from ? last : null);
+    this.renderMoves(); this.renderPlayers(); this.renderAbilities();
+  }
+  /** Apply a move to the real game; returns the move record or null. */
+  play(mv, by) {
+    if (this.isChaos) {
+      const r = chaos.makeMove(this.chess, this.cs, mv);
+      if (r.error) { toast(r.error, 'err'); return null; }
+      this.log.push({ kind: 'move', by, san: r.san, from: r.from, to: r.to, fen: this.chess.fen(), extra: !!r.extraMove });
+      return r;
+    }
+    return this.chess.move(mv);
   }
   userMove(from, to, promotion) {
-    const m = this.chess.move({ from, to, promotion });
+    const m = this.play({ from, to, promotion }, this.color);
+    if (!m) return this.sync();
     sound.forSan(m.san); this.sync();
-    if (!this.checkEnd()) this.botMove();
+    if (this.checkEnd()) return;
+    if (this.chess.turn() === this.color) { toast('⚡ Double move — go again!'); return; }
+    this.botMove();
   }
   async botMove() {
-    this.thinking = true; this.renderPlayers();
+    this.thinking = true; this.renderPlayers(); this.renderAbilities();
     const started = Date.now();
     const fen = this.chess.fen(), token = (this.token = {});
     let mv;
@@ -493,8 +658,18 @@ class BotGame extends GameView {
     await new Promise((r) => setTimeout(r, Math.max(0, 350 - (Date.now() - started)))); // feel natural
     if (token !== this.token || this.over || !currentGame || currentGame !== this) return;
     this.thinking = false;
-    if (mv) { const m = this.chess.move(mv); sound.forSan(m.san); }
-    this.sync(); this.checkEnd();
+    if (this.isChaos) {
+      // the engine doesn't know about frozen/shielded pieces; fall back to a legal alternative
+      const legal = chaos.legalMoves(this.chess, this.cs);
+      if (!mv || !legal.some((l) => l.from === mv.from && l.to === mv.to)) {
+        const caps = legal.filter((l) => l.captured);
+        const pool = caps.length ? caps : legal;
+        mv = pool[Math.floor(Math.random() * pool.length)];
+      }
+    }
+    if (mv) { const m = this.play({ from: mv.from, to: mv.to, promotion: mv.promotion }, this.color === 'w' ? 'b' : 'w'); if (m) sound.forSan(m.san); }
+    this.sync();
+    if (!this.checkEnd() && this.chess.turn() !== this.color) this.botMove();
   }
   async hint() {
     if (this.over || this.thinking || this.chess.turn() !== this.color) return;
@@ -507,7 +682,7 @@ class BotGame extends GameView {
     setTimeout(() => sqs.forEach((e) => e?.classList.remove('hinted')), 2000);
   }
   takeback() {
-    if (this.over) return;
+    if (this.over || this.isChaos) return;
     this.token = null; this.thinking = false;
     this.chess.undo();
     if (this.chess.turn() !== this.color) this.chess.undo();
@@ -515,38 +690,143 @@ class BotGame extends GameView {
   }
   checkEnd() {
     const c = this.chess;
+    if (this.isChaos) {
+      const st = chaos.gameStatus(c, this.cs);
+      if (st) this.end(st.result, st.reason);
+      return !!st;
+    }
     if (!c.isGameOver()) return false;
     if (c.isCheckmate()) this.end(c.turn() === 'w' ? '0-1' : '1-0', 'checkmate');
     else this.end('1/2-1/2', c.isStalemate() ? 'stalemate' : c.isInsufficientMaterial() ? 'insufficient material' : c.isThreefoldRepetition() ? 'threefold repetition' : '50-move rule');
     return true;
   }
-  end(result, reason) {
+  pgn(result) {
+    const me = state.user?.username || 'You';
+    const [W, B] = this.color === 'w' ? [me, this.bot.name] : [this.bot.name, me];
+    if (!this.isChaos) { this.chess.setHeader('White', W); this.chess.setHeader('Black', B); this.chess.setHeader('Result', result); return this.chess.pgn(); }
+    const body = this.log.map((e) => (e.kind === 'move' ? e.san : `{${e.by === 'w' ? 'White' : 'Black'}: ${e.text}}`)).join(' ');
+    return `[White "${W}"]\n[Black "${B}"]\n[Result "${result}"]\n[Variant "Chaos (abilities)"]\n\n${body} ${result}`;
+  }
+  async end(result, reason) {
     this.over = { result, reason }; this.token = null; this.thinking = false;
+    this.cancelTargeting();
     sound.end();
     const won = (result === '1-0' && this.color === 'w') || (result === '0-1' && this.color === 'b');
     const draw = result === '1/2-1/2';
     const st = botStats(); const s = (st[this.bot.id] ||= { w: 0, l: 0, d: 0 });
     s[won ? 'w' : draw ? 'd' : 'l']++; localStorage.setItem('botStats', JSON.stringify(st));
-    this.chess.setHeader('Result', result);
-    if (state.user) api('/api/botgame', { method: 'POST', body: JSON.stringify({ pgn: this.chess.pgn(), result, reason, botName: this.bot.name, color: this.color }) }).catch(() => {});
     $('#controls').innerHTML = '';
+    const again = `#/bot/${this.bot.id}/${this.color === 'w' ? 'b' : 'w'}${this.isChaos ? '/chaos' : ''}`;
     $('#banner').innerHTML = `<div class="banner result ${won ? 'win' : draw ? '' : 'loss'}"><div class="res">${result}</div><b>${won ? 'You win! 🎉' : draw ? 'Draw' : `${esc(this.bot.name)} wins`}</b><span>${reason}</span>
-      <div class="row"><a class="btn primary sm" href="#/bot/${this.bot.id}/${this.color === 'w' ? 'b' : 'w'}" id="again">Play again</a><a class="btn ghost sm" href="#/bots">Other bots</a></div></div>`;
-    this.renderPlayers();
+      <span id="earned"></span>
+      <div class="row"><a class="btn primary sm" href="${again}">Play again</a><a class="btn ghost sm" href="#/bots">Other bots</a></div></div>`;
+    this.renderPlayers(); this.renderAbilities();
+    if (state.user) {
+      try {
+        const r = await api('/api/botgame', { method: 'POST', body: JSON.stringify({ pgn: this.pgn(result), result, reason, botName: this.bot.name, botId: this.bot.id, color: this.color, mode: this.isChaos ? 'chaos' : 'classic', log: this.isChaos ? this.log : undefined }) });
+        if (r.earned && $('#earned')) $('#earned').innerHTML = `<span class="reward">+${r.earned} 🪙 credits</span>`;
+        else if (won && $('#earned')) $('#earned').innerHTML = '<small>Daily bot-credit limit reached</small>';
+      } catch {}
+    } else if (won && $('#earned')) $('#earned').innerHTML = '<small><a href="#/register">Sign up</a> to earn credits for wins</small>';
   }
   destroy() { super.destroy(); this.token = null; }
 }
-function pageBotGame(botId, color) {
+function pageBotGame(botId, color, mode) {
   const bot = BOTS.find((b) => b.id === botId);
   if (!bot) { location.hash = '#/bots'; return; }
-  currentGame = new BotGame(bot, color === 'r' ? (Math.random() < 0.5 ? 'w' : 'b') : color);
+  currentGame = new BotGame(bot, color === 'r' ? (Math.random() < 0.5 ? 'w' : 'b') : color, mode);
+}
+
+// ---------- shop ----------
+const TIER_ORDER = { common: 0, rare: 1, epic: 2, legendary: 3 };
+async function pageShop(purchaseId) {
+  view.innerHTML = '<div class="card center"><span class="spinner"></span></div>';
+  let shop;
+  try { shop = await api('/api/shop'); } catch (e) { view.innerHTML = `<div class="card">${esc(e.message)}</div>`; return; }
+  if (purchaseId && state.user) pollPurchase(purchaseId);
+  const w = shop.wallet;
+  if (w && state.user) state.user.wallet = w;
+  view.innerHTML = `
+    <div class="card"><div class="row between"><h2 style="margin:0">⚡ Abilities</h2><span id="shopWallet"></span></div>
+      <p class="muted">Unlock abilities with credits, then spend credits each time you use one in a <b>Chaos</b> game (max ${chaos.MAX_USES} per game). Earn credits by playing: +10 per finished game, +15 per win, +5 extra in Chaos, daily bonus, and beating bots.</p>
+      <div class="shop-grid" id="abilityGrid"></div></div>
+    <div class="card"><h2>💎 Get more credits</h2>
+      ${shop.paymentMode === 'demo' ? '<div class="demo-banner">🧪 <b>Demo mode:</b> payments are simulated and no money is charged. Set <code>STRIPE_SECRET_KEY</code> on the server to take real payments.</div>' : ''}
+      <div class="shop-grid">${shop.products.map((p) => `
+        <div class="shop-card product ${p.premium ? 'pass' : ''}"><div class="emoji">${p.emoji}</div><h3>${esc(p.name)}</h3>
+          <div class="amt">${p.premium ? '' : `${p.credits.toLocaleString()} 🪙`}</div>${p.tag ? `<p>${esc(p.tag)}</p>` : '<p></p>'}
+          <button class="btn primary" data-buy="${p.id}" ${p.premium && w?.premium ? 'disabled' : ''}>${p.premium && w?.premium ? 'Owned ✓' : `$${(p.cents / 100).toFixed(2)}`}</button></div>`).join('')}</div></div>
+    ${state.user ? `<div class="card"><h2>History</h2>${shop.history.length ? `<table class="table ledger"><tbody>${shop.history.map((h) => `<tr><td class="${h.delta > 0 ? 'pos' : 'neg'}">${h.delta > 0 ? '+' : ''}${h.delta}</td><td>${esc(h.reason)}</td><td class="muted">${ago(h.at)}</td></tr>`).join('')}</tbody></table>` : '<p class="muted">Nothing yet.</p>'}</div>` : ''}`;
+  const renderGrid = () => {
+    const w = state.user?.wallet;
+    $('#abilityGrid').innerHTML = [...shop.abilities].sort((a, b) => TIER_ORDER[a.tier] - TIER_ORDER[b.tier]).map((a) => {
+      const owned = w?.owned.includes(a.id);
+      const action = owned ? '<span class="btn sm" style="cursor:default">✓ Unlocked</span>'
+        : a.premium ? '<button class="btn sm" data-buy="arena_pass">👑 Arena Pass</button>'
+        : `<button class="btn primary sm" data-unlock="${a.id}" ${!w || w.credits < a.unlock ? 'disabled' : ''}>Unlock · ${a.unlock} 🪙</button>`;
+      return `<div class="shop-card ${owned ? 'owned' : ''} ${a.tier}"><div class="emoji">${a.emoji}</div><h3>${esc(a.name)}</h3>
+        <small class="tier-${a.tier}" style="text-transform:uppercase;font-weight:700">${a.tier}${a.freeAction ? ' · free action' : ''}</small>
+        <p>${esc(a.description)}</p><div class="row between"><span class="price">${a.cost} 🪙 / use</span>${action}</div></div>`;
+    }).join('');
+    renderShopWallet();
+  };
+  renderGrid();
+  view.onclick = async (e) => {
+    const un = e.target.closest('[data-unlock]'), buy = e.target.closest('[data-buy]');
+    if (un) {
+      if (!state.user) return (location.hash = '#/login');
+      try { const r = await api(`/api/abilities/${un.dataset.unlock}/unlock`, { method: 'POST' }); state.user.wallet = r.wallet; renderAccount(); renderGrid(); sound.ability(); toast(`${ABIL[un.dataset.unlock].emoji} ${ABIL[un.dataset.unlock].name} unlocked!`); }
+      catch (err) { toast(err.message, 'err'); }
+    }
+    if (buy) {
+      if (!state.user) return (location.hash = '#/login');
+      try {
+        const r = await api('/api/checkout', { method: 'POST', body: JSON.stringify({ product: buy.dataset.buy }) });
+        if (r.url) location.href = r.url; // Stripe Checkout
+        else if (r.demo) demoCheckout(r.id, shop.products.find((p) => p.id === buy.dataset.buy));
+      } catch (err) { toast(err.message, 'err'); }
+    }
+  };
+}
+function renderShopWallet() {
+  const el = $('#shopWallet'); if (!el) return;
+  const w = state.user?.wallet;
+  el.innerHTML = w ? `<span class="credits-pill">🪙 ${w.credits}</span>${w.premium ? ' <span class="tier tier-Gold">👑 Arena Pass</span>' : ''}` : '<a href="#/login">Log in</a> to earn and spend credits';
+}
+function demoCheckout(id, p) {
+  const dlg = document.createElement('dialog');
+  dlg.innerHTML = `<form method="dialog" class="checkout"><h3>${p.emoji} ${esc(p.name)} — $${(p.cents / 100).toFixed(2)}</h3>
+    <div class="demo-banner">🧪 Demo checkout — this is a simulation and <b>no real payment is taken</b>.</div>
+    <div class="fake-card">•••• •••• •••• 4242 &nbsp; 12/34 &nbsp; 123</div>
+    <div class="row end"><button class="btn ghost" value="cancel">Cancel</button><button class="btn primary" value="ok">Pay (demo)</button></div></form>`;
+  document.body.appendChild(dlg); dlg.showModal();
+  dlg.addEventListener('close', async () => {
+    dlg.remove();
+    if (dlg.returnValue !== 'ok') return;
+    try {
+      const r = await api(`/api/purchases/${id}/demo-confirm`, { method: 'POST' });
+      state.user.wallet = r.wallet; renderAccount(); sound.start();
+      toast(`Purchase complete! ${p.premium ? '👑 Welcome to the Arena Pass' : `+${p.credits} 🪙`}`);
+      pageShop();
+    } catch (e) { toast(e.message, 'err'); }
+  });
+}
+async function pollPurchase(id) {
+  for (let i = 0; i < 15; i++) {
+    try {
+      const r = await api(`/api/purchases/${id}`);
+      if (r.status === 'paid') { state.user.wallet = r.wallet; renderAccount(); toast('Payment received — thank you! 🎉'); return; }
+    } catch { return; }
+    await new Promise((res) => setTimeout(res, 2000));
+  }
+  toast('Payment is still processing — your credits will appear shortly.');
 }
 
 // ---------- leaderboard ----------
 async function pageLeaderboard(cat) {
-  const cats = ['bullet', 'blitz', 'rapid'];
+  const cats = ['bullet', 'blitz', 'rapid', 'chaos'];
   view.innerHTML = `<div class="card"><div class="row between"><h2>Leaderboard</h2>
-    <div class="tabs">${cats.map((c) => `<a href="#/leaderboard/${c}" class="${c === cat ? 'active' : ''}">${c}</a>`).join('')}</div></div>
+    <div class="tabs">${cats.map((c) => `<a href="#/leaderboard/${c}" class="${c === cat ? 'active' : ''}">${c === 'chaos' ? '⚡ chaos' : c}</a>`).join('')}</div></div>
     <div id="lb"><span class="spinner"></span></div>
     <details class="tiers"><summary>Rank tiers</summary><div class="tier-list">${[0, 900, 1200, 1500, 1800, 2100, 2400].map((r) => `<div>${tierBadge(r)} <small>${r}+</small></div>`).join('')}</div></details></div>`;
   try {

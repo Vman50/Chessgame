@@ -10,6 +10,26 @@ A complete chess website: play bots, play people in real time, and climb a ranke
 - **Profiles & archive**: game history with rating deltas, replay viewer (keyboard ← →), PGN copy/download. Bot games are saved to your history (unrated).
 - Guests can play casual games without signing up.
 
+## ⚡ Chaos mode, credits & shop
+- **Credits** 🪙: 100 to start, +10 per finished game (10+ moves), +15 for a win / +5 for a draw, +5 extra in Chaos, +25 daily bonus, and 1–20 for beating bots (capped at 60/day).
+- **Chaos mode** (online, against bots or friends) with its own rating ladder. Spend credits on up to 3 abilities per game:
+
+| Ability | Tier | Unlock | Per use | Effect |
+|---|---|---|---|---|
+| 🪖 Reinforcements | common | free | 5 | drop a pawn on your 2nd/3rd rank |
+| 🛡️ Shield | common | 60 | 8 | piece can't be captured for 2 enemy turns (free action) |
+| 🎯 Sniper Bishop | rare | 150 | 20 | bishop shoots any enemy piece on its diagonals, through blockers |
+| ❄️ Freeze | rare | 120 | 12 | enemy piece can't move next turn (free action) |
+| 🔄 Swap | rare | 100 | 12 | swap two of your pieces |
+| 🌀 Teleport | epic | 250 | 25 | move a piece anywhere in your half |
+| ⚡ Double Move | epic | 300 | 30 | move twice (free action) |
+| 🧟 Necromancy | epic | 350 | 35 | revive your best captured piece |
+| 👑 Royal Decree | legendary | Arena Pass | 40 | promote a pawn on the spot |
+| ☄️ Meteor Strike | legendary | Arena Pass | 50 | wipe out a 3×3 area |
+
+- **Shop**: credit packs ($0.99 / $2.99 / $7.99) and the **Arena Pass** ($4.99: legendary abilities, 2× credit earnings, gold name, 1000 credits).
+- **Payments**: without configuration the shop runs in **demo mode** (simulated checkout, no money moves). For real payments set `STRIPE_SECRET_KEY` and `STRIPE_WEBHOOK_SECRET`, and point a Stripe webhook for `checkout.session.completed` at `/api/stripe/webhook`. Set `DISABLE_DEMO_PAYMENTS=1` to turn the shop off entirely.
+
 ## Run
 ```bash
 npm install
@@ -26,6 +46,9 @@ server/rating.js   Elo, time-control categories, rank tiers
 server/db.js       SQLite schema & queries
 public/js/app.js   single-page app (lobby, game, bots, leaderboard, profile, auth)
 public/js/board.js chessboard (drag & drop / click, promotion picker)
+public/js/abilities.js Chaos-mode rules (shared by server and browser)
+server/economy.js  credits, unlocks, rewards, purchases
+server/payments.js Stripe Checkout / demo checkout
 public/js/engine.js bot engine (alpha-beta, quiescence, PST eval, opening book)
 public/js/bot-worker.js runs the engine off the main thread
 ```

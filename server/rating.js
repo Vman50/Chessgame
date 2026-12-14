@@ -1,13 +1,15 @@
 // Elo rating + rank tiers
 export const START_RATING = 1200;
-export const CATEGORIES = ['bullet', 'blitz', 'rapid'];
+export const CATEGORIES = ['bullet', 'blitz', 'rapid', 'chaos'];
+export const MODES = ['classic', 'chaos'];
 
 export const TIME_CONTROLS = {
   '1+0': { base: 60, inc: 0 }, '2+1': { base: 120, inc: 1 },
   '3+0': { base: 180, inc: 0 }, '3+2': { base: 180, inc: 2 }, '5+0': { base: 300, inc: 0 },
   '10+0': { base: 600, inc: 0 }, '15+10': { base: 900, inc: 10 },
 };
-export function categoryOf(tc) {
+export function categoryOf(tc, mode = 'classic') {
+  if (mode === 'chaos') return 'chaos';
   const { base, inc } = TIME_CONTROLS[tc];
   const est = base + 40 * inc; // estimated game duration, like lichess
   return est < 180 ? 'bullet' : est < 480 ? 'blitz' : 'rapid';

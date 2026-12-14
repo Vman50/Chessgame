@@ -19,3 +19,4 @@ export const sound = {
   low: () => tone(1200, 0.05, 'square', 0.05),
   forSan(san) { if (san.includes('+') || san.includes('#')) this.check(); else if (san.includes('x')) this.capture(); else this.move(); },
 };
+sound.ability = () => { [300, 500, 800, 1200].forEach((f, i) => tone(f, 0.12, 'sawtooth', 0.05, i * 0.05)); };
